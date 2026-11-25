@@ -241,6 +241,7 @@ const EN: Record<string, string> = {
   "打开下载页失败：{error}": "Failed to open the download page: {error}",
   // 状态消息（编辑/保存/打开/关闭）
   "已打开": "Opened",
+  "Markdown 与纯文本文档的编辑通道尚未启用。当前版本打开它们会破坏原文，故已拒绝打开。": "Editing Markdown and plain-text documents is not enabled yet. Opening them in this version would damage the file, so the open was refused.",
   "打开失败：{error}": "Failed to open: {error}",
   "无法打开文件：{error}": "Cannot open the file: {error}",
   "已新建文档": "New document created",

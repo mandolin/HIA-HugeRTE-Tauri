@@ -8,18 +8,24 @@ Each contract lists its guarantee, the automated evidence guarding it, and the c
 
 **Guaranteed**
 
-- Documents are UTF-8 encoded HTML with the `.htm` or `.html` extension (case-insensitive). Files without a supported extension are rejected rather than guessed.
-- Opening a complete HTML document and saving it — **even with no edits** — preserves the document's full structure: the doctype, `<head>` (including `<meta charset>` and `<title>`), the `<body …>` open tag with its attributes, and everything after `</body>` (typically `</body></html>`).
-- The editor surface carries the document **body** only; document-level head content is preserved separately and reassembled on save. Editing the head/doctype is possible through the source views.
+- Documents are UTF-8 encoded, with one of these supported extensions (case-insensitive): **HTML** `.htm` / `.html`, **Markdown** `.md` / `.markdown`, **plain text** `.txt` / `.text` / `.log`. Files without a supported extension are rejected rather than guessed.
+- The **editing channel depends on the format**: HTML documents use the rich-text (WYSIWYG) editor; Markdown and plain text are edited as **plain text**, byte-for-byte as they are on disk. This is not a preference — a rich-text editor rewrites Markdown syntax and wraps plain text in HTML tags, so the two channels exist to keep those formats faithful.
+- **Line endings and byte-order marks are preserved verbatim.** A `\r\n` file stays `\r\n`, and a file without a trailing newline keeps having none. The application never normalises line endings.
+- Opening a complete **HTML** document and saving it — **even with no edits** — preserves the document's full structure: the doctype, `<head>` (including `<meta charset>` and `<title>`), the `<body …>` open tag with its attributes, and everything after `</body>` (typically `</body></html>`). This structure guarantee applies to HTML only; Markdown and plain text have no head/body concept.
+- The editor surface carries the HTML document **body** only; document-level head content is preserved separately and reassembled on save. Editing the head/doctype is possible through the source views.
 - Tabs may carry a display alias; the alias is **never** written into the file or used as a file name.
+- A save-as path that already carries a supported extension keeps it: saving as `notes.md` never becomes `notes.html`.
 
 **Not guaranteed**
 
-- Byte-for-byte preservation of formatting whitespace, attribute ordering, or attribute quoting. Content is re-serialized by the editor.
-- Legacy encodings (GBK/GB18030/UTF-16) and non-HTML document types.
+- Byte-for-byte preservation of formatting whitespace, attribute ordering, or attribute quoting **in HTML documents**. Content is re-serialized by the editor. (Markdown and plain text are exempt from re-serialization entirely.)
+- Legacy encodings (GBK/GB18030/UTF-16).
+- **Markdown semantics beyond rendering**: the application renders Markdown for preview but does not promise a CommonMark conformance level, plugin support, or a round-trip through a Markdown AST. The file on disk is the source of truth and is never rewritten from a rendered tree.
 - Execution of scripts inside documents (the editor is not a browser sandbox).
 
-**Evidence**: `src/document.test.ts` (whole-document split/reassembly invariants), `src/tabs.test.ts` (alias normalization never touches paths).
+**Migration note (v2.0.0)**: the `1.0.0` line guaranteed HTML only and rejected every other extension. `2.0.0` widens the accepted extensions and adds the Markdown/plain-text editing channel. Nothing is removed: every `.htm` / `.html` document that opened under `1.0.0` still opens and saves identically.
+
+**Evidence**: `src/document.test.ts` (whole-document split/reassembly invariants), `src/document-format.test.ts` (three-format classification, extension handling), `src/markdown/render.test.ts` (raw HTML escaped, link-protocol whitelist), `src/contract-freeze.test.ts` (format whitelist single source of truth, renderer security configuration), `src-tauri/src/lib.rs` tests (`接受三格式扩展名且忽略大小写`, `markdown_文档的换行与无尾换行原样往返`).
 
 ## 2. Keyboard shortcuts
 

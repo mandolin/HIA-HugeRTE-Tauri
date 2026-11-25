@@ -20,6 +20,10 @@ import "hugerte/themes/silver";
 import "hugerte/skins/content/default/content";
 import "hugerte/skins/ui/oxide/skin";
 import { buildDiscardConfirmMessage, createNewDocument, documentFromPayload, ensureHtmlExtension, getDocumentLabel, splitDocumentParts, type DocumentPayload, type DocumentState } from "./document";
+// 中文：格式判定走单一事实源（W-hrt-P21）。当前仅用于打开闸门；编辑器分流接线后承担主判定。
+// English: Format detection goes through the single source of truth (W-hrt-P21). Today it only feeds
+//          the open gate; once editor routing lands it carries the main decision.
+import { getDocumentFormat, usesRichTextEditor } from "./document-format";
 import { appendDocumentTab, createUntitledTab, closeTab, MAX_TABS, overflowStartIndex, setTabAlias, setTabPinned, summarizeTabs, TAB_ALIAS_MAX_LENGTH, type TabState } from "./tabs";
 import {
   buildDefaultCharacterMap,
@@ -1552,6 +1556,27 @@ function confirmDiscardChanges(): Promise<boolean> {
  * "replace current" semantics became "open in a new tab".
  */
 async function openPayload(payload: DocumentPayload): Promise<void> {
+  // 中文：**格式闸门（2026-11-25，必须保留直到纯文本通道接线）**。
+  //       原生层已按 ADR-0008 放行 .md/.markdown/.txt/.text/.log 的读写，但前端目前**只有 HugeRTE
+  //       一条编辑通道**：它会按 HTML 解析正文，保存时重新序列化。Markdown 与纯文本没有 <body>，
+  //       `splitDocumentParts` 会把整篇当 body 交给 HugeRTE，于是 `# 标题`、`**粗体**`、缩进、
+  //       行尾空格都会被 HTML 化——**打开再保存即破坏原文**。
+  //       因此在这些格式有了自己的纯文本通道之前，这里必须明确拒绝并说明原因，绝不"先打开看看"。
+  //       Rust 白名单放宽是给后续接线做准备，前端闸门才是当前用户可见的真实边界。
+  // English: **Format gate (2026-11-25; must stay until the plain-text channel is wired).**
+  //       The native layer already accepts .md/.markdown/.txt/.text/.log per ADR-0008, but the frontend
+  //       has **only the HugeRTE channel**: it parses the body as HTML and re-serialises on save.
+  //       Markdown and plain text have no <body>, so `splitDocumentParts` hands the whole file to
+  //       HugeRTE, and headings, emphasis, indentation and trailing spaces all get HTML-ised —
+  //       **opening then saving destroys the original**. Until these formats have their own plain-text
+  //       channel, refuse explicitly and say why; never "just open it to have a look".
+  //       The widened native whitelist prepares the wiring; this gate is the real user-visible
+  //       boundary today.
+  if (payload.path && !usesRichTextEditor(getDocumentFormat(payload.path) ?? "html")) {
+    setStatus(t("Markdown 与纯文本文档的编辑通道尚未启用。当前版本打开它们会破坏原文，故已拒绝打开。"));
+    return;
+  }
+
   // 中文：快照前先落盘源码编辑（与 switchToTab 同款闸口）。
   // English: Flush source edits before the snapshot (same gate as switchToTab).
   await flushSourceEdits();

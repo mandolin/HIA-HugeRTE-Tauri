@@ -2,6 +2,18 @@
 
 All notable public changes will be documented in this file.
 
+## Unreleased (targets 2.0.0)
+
+Entries accumulate here until the `2.0.0` release; this line ships no intermediate minor versions.
+
+- Fixed **`Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+F` doing nothing**. The contract promised these shortcuts and the menu displayed them, but no keyboard handler had ever been bound — pressing `Ctrl+S` inside the editor had no effect at all. The shortcuts now work in both the shell and the editing area, including after switching the interface language (which rebuilds the editor).
+- Added the **format foundation for Markdown and plain text** documents (`.md`, `.markdown`, `.txt`, `.text`, `.log`): format classification, a rendering pipeline for Markdown previews, and the ability to read and write these formats. HTML remains the primary format and the rich-text editor is unchanged.
+- Markdown rendering treats documents as untrusted: raw HTML inside a Markdown document is escaped rather than executed, and links using `javascript:`, `vbscript:`, `file:` or non-image `data:` schemes are dropped.
+- **Editing Markdown and plain text is not enabled yet.** The current release opens these formats in the rich-text editor, which would rewrite them as HTML and damage the file, so opening them is refused with an explanation until their own plain-text editing channel ships. The format foundation above is groundwork for that channel.
+- The file tree gained **management operations** with a scoped write permission model: create a folder, create a document, rename within a directory, and delete. Renaming never moves a file between directories, and a document that is currently open cannot be renamed or deleted (close its tab first). The interface for these operations is still being designed; the underlying commands and their safety checks are in place.
+- **Deleting always goes to the Recycle Bin**, never to permanent deletion, so an accidental delete can be recovered. When the Recycle Bin is unavailable for a location (for example a network drive), the system warns before destroying anything.
+- Write permission is limited to the open document's folder and its subfolders, plus the working directory when the document lives inside it. The application never accepts an arbitrary write path from the interface layer, and no general-purpose filesystem capability was added.
+
 ## v1.2.0 - 2026-11-19
 
 Adds interface internationalisation and a full colour-theme system.
