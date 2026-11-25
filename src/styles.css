@@ -356,6 +356,36 @@ body.explorer-resizing { cursor: col-resize; user-select: none; }
 .tree__caret { width: 1.15rem; flex: none; border: none; background: transparent; color: var(--c-text-muted); font-size: .72rem; cursor: pointer; padding: 0; }
 .tree__caret:hover, .tree__caret:focus-visible { color: var(--c-accent); }
 .tree__empty { padding: .3rem .5rem; color: var(--c-text-disabled); font-size: .8rem; }
+/* 中文：树内行内编辑输入框（W-hrt-P17 新建/重命名）——占满剩余宽度、沿用树行字号，
+   让"就地改名"在视觉上仍是那一行，而不是弹出一个新控件。 */
+/* English: Inline edit input inside the tree (W-hrt-P17 new/rename) — fills the remaining width at
+   the tree-row font size so renaming in place still looks like that same row rather than a new
+   control appearing. */
+.tree__row .tree__inline-input { flex: 1 1 auto; min-width: 0; font: inherit; padding: .06rem .3rem; border: 1px solid var(--c-accent); border-radius: .22rem; background: var(--c-surface); color: var(--c-text); }
+
+/* 中文：树条目右键菜单（W-hrt-P17 管理入口）。绝对定位于视口，随点击位置出现；
+   复用外壳既有的浮层关闭机制（外点/Esc/编辑区点击），不另造一套。 */
+/* English: Tree context menu (the W-hrt-P17 management entry). Positioned absolutely in the viewport
+   at the click point; reuses the shell's existing floater-dismissal mechanism (outside click/Esc/
+   editor click) instead of inventing a second one. */
+.tree-menu { position: fixed; z-index: 60; min-width: 11.5rem; padding: .22rem; border: 1px solid var(--c-border); border-radius: .4rem; background: var(--c-surface); box-shadow: 0 8px 24px rgb(0 0 0 / .16); font-size: .84rem; }
+.tree-menu__item { display: flex; align-items: center; gap: .45rem; width: 100%; padding: .3rem .5rem; border: none; border-radius: .26rem; background: transparent; color: var(--c-text); font: inherit; text-align: left; cursor: pointer; }
+.tree-menu__item:hover:not(:disabled), .tree-menu__item:focus-visible:not(:disabled) { background: var(--c-hover); }
+.tree-menu__item:disabled { color: var(--c-text-disabled); cursor: default; }
+.tree-menu__item--danger { color: var(--c-danger); }
+.tree-menu__sep { height: 1px; margin: .2rem .35rem; background: var(--c-border); }
+
+/* 中文：浏览根来源指示条（W-hrt-P17 原型 v1 §①）——写能力要求"我在哪棵树下"始终可见。 */
+/* English: Browsing-root source indicator (W-hrt-P17 prototype v1 §1) — write capability requires
+   "which tree am I in" to stay visible. */
+.explorer__rootsource { display: flex; align-items: center; gap: .3rem; padding: .25rem .45rem; border-bottom: 1px solid var(--c-border); background: var(--c-surface-alt); font-size: .78rem; color: var(--c-text-2); min-width: 0; }
+.explorer__rootsource-tag { flex: none; padding: .06rem .34rem; border-radius: .2rem; font-size: .72rem; font-weight: 600; }
+.explorer__rootsource-tag--work { background: color-mix(in srgb, var(--c-accent) 16%, var(--c-surface)); color: var(--c-accent); }
+.explorer__rootsource-tag--doc { background: var(--c-hover); color: var(--c-text-2); }
+.explorer__rootsource-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.explorer__rootsource-switch { flex: none; margin-left: auto; padding: 0; border: none; background: none; color: var(--c-accent); font: inherit; font-size: .76rem; text-decoration: underline; cursor: pointer; }
+.explorer__rootsource-switch:disabled { color: var(--c-text-disabled); text-decoration: none; cursor: default; }
+.explorer__rootsource-switch:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 1px; }
 .explorer__preview { margin: .45rem; padding: .5rem .6rem; border: 1px solid var(--c-border-3); border-radius: .4rem; font-size: .78rem; color: var(--c-text-2); background: var(--c-surface-alt); display: grid; gap: .3rem; }
 .explorer__preview[hidden] { display: none; }
 .explorer__preview button { font: inherit; border: 1px solid var(--c-accent-mid); border-radius: .3rem; background: var(--c-surface); color: var(--c-accent); padding: .15rem .5rem; cursor: pointer; justify-self: start; }

@@ -24,6 +24,12 @@ import { buildDiscardConfirmMessage, createNewDocument, documentFromPayload, ens
 // English: Format detection goes through the single source of truth (W-hrt-P21). Today it only feeds
 //          the open gate; once editor routing lands it carries the main decision.
 import { getDocumentFormat, usesRichTextEditor } from "./document-format";
+// 中文：资源树管理 UI 的纯函数与常量（W-hrt-P17）。交互函数留在本文件（需要外壳状态），
+//       可测的逻辑（菜单项构造、行内命名输入、已打开拦截）集中在该模块。
+// English: Pure functions and constants for the explorer management UI (W-hrt-P17). Interactive
+//          functions stay here (they need shell state); testable logic (menu construction, inline
+//          naming, open-entry blocking) lives in that module.
+import { CREATABLE_DOCUMENT_KINDS, isEntryBlockedByOpenDocument, initialContentForNewDocument, promptForEntryName } from "./ui/explorer-management";
 import { appendDocumentTab, createUntitledTab, closeTab, MAX_TABS, overflowStartIndex, setTabAlias, setTabPinned, summarizeTabs, TAB_ALIAS_MAX_LENGTH, type TabState } from "./tabs";
 import {
   buildDefaultCharacterMap,
@@ -76,9 +82,14 @@ app.innerHTML = `
                 <button id="explorer-up" type="button" title="向上（浏览上一级目录）" class="explorer__up" aria-label="向上">↑</button>
                 <nav id="explorer-breadcrumb" class="explorer__breadcrumb" aria-label="目录路径"></nav>
               </div>
+              <!-- 中文：浏览根来源指示条（W-hrt-P17 原型 v1 §①）——由 renderRootSource() 构建。
+                   写能力需要来源可见：用户必须能判断"我在哪棵树下操作"。 -->
+              <!-- English: Browsing-root source indicator (W-hrt-P17 prototype v1 §1), built by
+                   renderRootSource(). Write capability requires visible provenance: the user must be
+                   able to tell which tree they are operating in. -->
+              <div class="explorer__rootsource" aria-live="polite"></div>
               <div id="explorer-tree" class="tree" role="tree"></div>
-              <div id="explorer-preview" class="explorer__preview" hidden></div>
-            </div>
+              <div id="explorer-preview" class="explorer__preview" hidden></div>            </div>
             <div id="explorer-pane-outline" class="explorer__pane explorer__pane--stack" data-pane="outline" hidden>
               <div id="explorer-outline" class="outline" role="tree" aria-label="文档大纲"></div>
             </div>
@@ -1400,9 +1411,17 @@ async function rebuildEditorForLanguage(): Promise<void> {
  * body font size.
  */
 async function initializeEditor(): Promise<void> {
+  // 中文：先恢复工作目录再建编辑器——它决定首次渲染时浏览根取自哪棵树，晚于渲染会闪一下错误的根。
+  // English: Restore the working directory before creating the editor — it decides which tree the
+  //       browsing root comes from on the first render; doing it later makes the wrong root flash.
+  await restoreWorkingDirectory();
   await createEditorInstance();
   await replaceDocument(tabs[activeIndex].document);
   applyEditorFontSize();
+  // 中文：把"当前打开文档集合"同步给原生侧（"已打开禁止重命名/删除"的权威判定依据）。
+  // English: Sync the "currently open documents" set to the native side (the authoritative basis for
+  //       "an open document cannot be renamed/deleted").
+  syncOpenDocumentsToNative();
 }
 
 /**
@@ -1430,18 +1449,35 @@ async function replaceDocument(nextState: DocumentState): Promise<void> {
 
 /**
  * @lang zh-CN
- * 文档切换时复位资源树：浏览目录回到新文档所在目录、清空展开与选中。浏览目录在无文档
- * （baseDir 为空）时留空，侧栏随之隐藏。
+ * 文档切换时复位资源树。
+ *
+ * **原型 v1 §① 定案：保持工作目录**——若已设定工作目录，浏览根不随文档变化（用户显式指定的
+ * "我的项目"不该因为切了个标签就跳走，否则工作目录形同虚设）。未设定工作目录时维持原有行为：
+ * 浏览根回到新文档所在目录。展开与选中状态始终清空（它们属于上一个文档的视图上下文）。
  * @lang en
- * Reset the explorer on document change: the browsing directory returns to the new document's
- * directory, with expansion and selection cleared. With no document (empty baseDir) the browsing
- * directory stays empty and the sidebar hides.
+ * Reset the explorer on document change.
+ *
+ * **Prototype v1 §1 decided: keep the working directory** — when one is set, the browsing root does
+ * not follow the document (an explicitly chosen "my project" must not jump away because a tab
+ * changed, otherwise the working directory is pointless). With no working directory the previous
+ * behaviour holds: the browsing root returns to the new document's directory. Expansion and
+ * selection are always cleared — they belong to the previous document's view context.
  */
 function resetExplorerFor(documentState: DocumentState): void {
   // 中文：baseDir 是 Rust canonicalize 的结果（带 `\\?\` 前缀），先归一化再用于面包屑与路径拼接。
   // English: baseDir is Rust's canonicalized result (with the `\\?\` prefix); normalize it before
   //       it feeds the breadcrumb and path joining.
-  explorerRootPath = documentState.baseDir ? normalizeWindowsPath(documentState.baseDir) : "";
+  const documentDir = documentState.baseDir ? normalizeWindowsPath(documentState.baseDir) : "";
+  // 中文：有工作目录则保持它（且只在当前根为空时才接管，避免每次切文档都把用户手动导航到的
+  //       子目录重置回工作目录根——那同样是"视图被抢走"）。
+  // English: With a working directory, keep it — and only take over when the current root is empty,
+  //          so each tab switch does not reset a subtree the user navigated into by hand (that would
+  //          equally be "the view being taken away").
+  if (workingDirectoryPath && !explorerRootPath) {
+    explorerRootPath = workingDirectoryPath;
+  } else if (!workingDirectoryPath) {
+    explorerRootPath = documentDir;
+  }
   expandedDirs.clear();
   if (explorerRootPath) expandedDirs.add(explorerRootPath);
   selectedTreePath = null;
@@ -2341,6 +2377,42 @@ let explorerRootPath = "";
 
 /**
  * @lang zh-CN
+ * 工作目录（ADR-0007 方案 C 的作用域来源，原型 v1 §① 定案「保持工作目录」）。空串表示未设定。
+ *
+ * 语义分层（务必区分，这是 ADR-0007 刻意分开的两件事）：
+ * - **浏览**：有工作目录且浏览根为空时，侧栏以它为根；
+ * - **写授权**：权威判定在 Rust 侧（`working_directory` 状态 + `authorize_write_target`），
+ *   本变量只用于 UI 呈现（根来源标签、是否显示「回到文档目录」）。
+ * 前端这份值不参与授权判断——否则改一行前端状态就能扩大写权限。
+ * @lang en
+ * The working directory (a scope source under ADR-0007 option C; prototype v1 §1 decided "keep the
+ * working directory"). An empty string means unset.
+ *
+ * Two layers, deliberately separate per ADR-0007:
+ * - **Browsing**: with a working directory and an empty browsing root, the sidebar roots there;
+ * - **Write authorisation**: the authoritative check lives in Rust (`working_directory` state plus
+ *   `authorize_write_target`); this variable is for UI presentation only (the root-source label,
+ *   whether to show "back to document directory").
+ * This frontend value never participates in authorisation — otherwise editing one line of frontend
+ * state would widen write permission.
+ */
+let workingDirectoryPath = "";
+
+/**
+ * @lang zh-CN
+ * 工作目录的持久化键。属于**新增**契约键（`docs/contract-freeze.md` §5 允许新增，禁止静默改名）。
+ * 只存一个路径字符串；路径失效（目录被删/移动）时由侧栏空态提示重新指定，与 ADR-0004 的
+ * 失效语义一致。
+ * @lang en
+ * Persistence key for the working directory. This is a **new** contract key (§5 allows additions and
+ * forbids silent renames). It stores a single path string; when the path becomes invalid (directory
+ * deleted or moved) the sidebar's empty state asks the user to pick another, matching ADR-0004's
+ * invalidation semantics.
+ */
+const WORKING_DIRECTORY_KEY = "hia-hugerte.working-directory";
+
+/**
+ * @lang zh-CN
  * 用户对目录树的显隐选择（维护者 2026-11-10 需求：右上切换按钮）。持久化到 localStorage
  * 落实 ADR-0003 第 6 条「折叠状态记入用户数据」——与历史「不记录模式」同一机制，随
  * WebView2 用户数据目录持久化；仅表达用户意愿，「有无文档」仍由浏览目录决定。
@@ -2428,12 +2500,18 @@ async function renderExplorerTree(): Promise<void> {
   explorerTree.textContent = "";
   explorerPreview.hidden = true;
   const baseDir = state().baseDir;
-  if (!baseDir) {
+  // 中文：有工作目录时即使没有打开文档也应能浏览（工作目录就是"先定工作区再建文档"的前提）。
+  //       这正是原型 v1 §① 第三种态（未设定工作目录时才是"必须有文档"）。
+  // English: With a working directory the tree must be browsable even with no document open (that is
+  //       exactly what "define the workspace, then create the first document" needs). This is the
+  //       prototype v1 §1 third state — only the *unset* case requires an open document.
+  if (!baseDir && !workingDirectoryPath) {
     updateExplorerVisibility();
     return;
   }
   updateExplorerVisibility();
   explorerScope.textContent = t("浏览：可逐级导航（文档内容引用仍限于文档目录作用域）");
+  renderRootSource();
   renderBreadcrumb();
   const rootRow = buildTreeRow(
     { name: pathLeafName(explorerRootPath), isDir: true, size: 0, isSupportedAsset: false },
@@ -2450,6 +2528,69 @@ async function renderExplorerTree(): Promise<void> {
     return;
   }
   await appendTreeChildren(explorerTree, explorerRootPath, 1);
+}
+
+/**
+ * @lang zh-CN
+ * 渲染「浏览根来源」指示条（原型 v1 §①）：明确告诉用户侧栏现在看的是**工作目录**还是**文档目录**，
+ * 并提供一键互换的链接。
+ *
+ * 为什么必须有这条：ADR-0003 修订版让浏览根可自由导航，加上工作目录后同一个侧栏可能有三个来源
+ * （工作目录 / 文档目录 / 用户手动导航到别处）。没有指示条时用户无法判断"我现在删的这个文件
+ * 到底在哪棵树下"——而删除是不可逆的（虽然有回收站）。来源可见是写能力的配套要求，不是装饰。
+ * @lang en
+ * Render the "browsing root source" indicator (prototype v1 §1): it tells the user plainly whether
+ * the sidebar is showing the **working directory** or the **document directory**, and offers a
+ * one-click swap.
+ *
+ * Why it must exist: ADR-0003's revised browsing model allows free navigation, and with a working
+ * directory the same sidebar can have three sources (working directory / document directory / wherever
+ * the user navigated). Without the indicator a user cannot tell which tree the file they are about to
+ * delete lives in — and deletion is irreversible (the Recycle Bin notwithstanding). Visible provenance
+ * is a prerequisite of write capability, not decoration.
+ */
+function renderRootSource(): void {
+  const host = explorerPanel.querySelector<HTMLElement>(".explorer__rootsource");
+  if (!host) return;
+  host.textContent = "";
+  const baseDir = state().baseDir;
+  const documentDir = baseDir === null || baseDir === "" ? "" : normalizeWindowsPath(baseDir);
+  // 中文：判定"当前根是不是工作目录"——用归一化比较，避免尾分隔符差异造成误判。
+  // English: Decide whether the current root is the working directory — compare normalised forms so a
+  //          trailing-separator difference cannot misjudge it.
+  const isWorkingRoot = workingDirectoryPath !== "" && normalizeForCompare(explorerRootPath) === normalizeForCompare(workingDirectoryPath);
+  const tag = document.createElement("span");
+  tag.className = `explorer__rootsource-tag ${isWorkingRoot ? "explorer__rootsource-tag--work" : "explorer__rootsource-tag--doc"}`;
+  tag.textContent = isWorkingRoot ? t("工作目录") : t("文档目录");
+  host.appendChild(tag);
+  const name = document.createElement("span");
+  name.className = "explorer__rootsource-name";
+  name.textContent = pathLeafName(explorerRootPath);
+  name.title = explorerRootPath;
+  host.appendChild(name);
+  // 中文：互换链接——两个根都存在时才提供，只有一个根时提供"设定工作目录…"。
+  // English: The swap link — offered only when both roots exist; with a single root it offers "set
+  //          working directory…" instead.
+  const switchLink = document.createElement("button");
+  switchLink.type = "button";
+  switchLink.className = "explorer__rootsource-switch";
+  if (workingDirectoryPath === "") {
+    switchLink.textContent = t("设定工作目录…");
+    switchLink.addEventListener("click", () => { void chooseWorkingDirectory(); });
+  } else if (isWorkingRoot) {
+    switchLink.textContent = t("回到文档目录");
+    switchLink.disabled = documentDir === "";
+    switchLink.addEventListener("click", () => { void setExplorerRoot(documentDir); });
+  } else {
+    switchLink.textContent = t("回到工作目录");
+    switchLink.addEventListener("click", () => { void setExplorerRoot(workingDirectoryPath); });
+  }
+  host.appendChild(switchLink);
+}
+
+/** @lang zh-CN 路径比较用的归一化（分隔符统一、大小写折叠、去尾部分隔符）；仅用于前端展示判断。 / @lang en Normalisation for path comparison in the UI (unified separators, folded case, trailing separator removed); presentation checks only. */
+function normalizeForCompare(value: string): string {
+  return value.replace(/[\\/]+$/, "").replace(/\//g, "\\").toLowerCase();
 }
 
 /** @lang zh-CN 取路径末段名（盘符根回退为盘符本身，如 "C:\" → "C:"）。 / @lang en Last path segment (drive roots fall back to the drive itself, e.g. "C:\" → "C:"). */
@@ -2769,6 +2910,12 @@ function buildTreeRow(entry: TreeEntryPayload, entryPath: string, expanded: bool
       if (!entry.isDir) void openFromPath(entryPath);
     }
   });
+  // 中文：右键打开树管理菜单（W-hrt-P17 原型 v1 §③ 定案的唯一管理入口）。外壳已全局屏蔽原生
+  //       右键菜单，因此这里不会与 WebView2 默认菜单冲突。
+  // English: Right-click opens the tree management menu (the only management entry, decided in
+  //       prototype v1 §3). The shell suppresses the native context menu globally, so this cannot
+  //       collide with WebView2's default menu.
+  row.addEventListener("contextmenu", (event) => { openTreeMenu(event, entryPath, entry.isDir); });
   return row;
 }
 
@@ -2787,6 +2934,369 @@ function renderTreeSelection(): void {
   explorerTree.querySelectorAll(".tree__row--selected").forEach((row) => row.classList.remove("tree__row--selected"));
   if (selectedTreePath === null) return;
   explorerTree.querySelector(`.tree__row[data-path="${CSS.escape(selectedTreePath)}"]`)?.classList.add("tree__row--selected");
+}
+
+// ===== 资源树管理操作（W-hrt-P17；ADR-0007 定案，原型 v1 §③⑤ 定案） =====
+//
+// 中文：本段是写能力的**前端入口**。安全边界全部在 Rust 层（`create_explorer_directory` /
+// `create_explorer_document` / `rename_explorer_entry` / `delete_explorer_entry`），这里只做
+// 「收集用户意图 → 传父目录 + 单段名字 → 显示结果」。前端不拼装任意绝对写目标。
+// English: This section is the **frontend entry** for write capability. Every safety boundary lives in
+// Rust (`create_explorer_directory` / `create_explorer_document` / `rename_explorer_entry` /
+// `delete_explorer_entry`); here we only "collect the user's intent → pass parent directory + a single
+// segment name → show the outcome". The frontend never assembles an arbitrary absolute write target.
+
+/** @lang zh-CN 当前打开着的右键菜单；同一时刻只允许一个（与浮层机制同约定）。 / @lang en The currently open context menu; only one at a time (same convention as the floater mechanism). */
+let activeTreeMenu: HTMLElement | null = null;
+
+/** @lang zh-CN 关闭树右键菜单并摘掉其外点/Esc 监听。 / @lang en Close the tree context menu and detach its outside-click/Esc listeners. */
+function closeTreeMenu(): void {
+  if (!activeTreeMenu) return;
+  activeTreeMenu.remove();
+  activeTreeMenu = null;
+  document.removeEventListener("mousedown", handleTreeMenuOutsideClick, true);
+  document.removeEventListener("keydown", handleTreeMenuKeyDown, true);
+  if (activeFloaterCloser === closeTreeMenu) activeFloaterCloser = null;
+}
+
+/** @lang zh-CN 外点关闭：点击菜单外任何位置即关。 / @lang en Outside-click dismissal: any click outside the menu closes it. */
+function handleTreeMenuOutsideClick(event: MouseEvent): void {
+  if (activeTreeMenu && !activeTreeMenu.contains(event.target as Node)) closeTreeMenu();
+}
+
+/** @lang zh-CN Esc 关闭（契约 §2 冻结项：浮层须能被 Esc 关掉）。 / @lang en Esc dismisses (contract §2 frozen item: floating surfaces must close on Esc). */
+function handleTreeMenuKeyDown(event: KeyboardEvent): void {
+  if (event.key === "Escape") { event.preventDefault(); closeTreeMenu(); }
+}
+
+/**
+ * @lang zh-CN
+ * 为一个树条目构造菜单项定义。目录与文件的可选项不同——这正是原型 v1 选择右键菜单而非行内按钮的
+ * 理由之一：行内按钮必须常驻一套，无法按类型区分。
+ * @lang en
+ * Build the menu-item definitions for one tree entry. Directories and files differ — one reason the
+ * prototype chose a context menu over inline buttons: inline buttons must render one fixed set and
+ * cannot vary by entry type.
+ */
+function buildTreeMenuItems(entryPath: string, isDir: boolean): Array<{ label: string; disabled?: boolean; danger?: boolean; separator?: boolean; run?: () => void }> {
+  const parentDir = isDir ? entryPath : (parentPath(entryPath) ?? entryPath);
+  const blocked = isEntryBlockedByOpenDocument(entryPath, openDocumentAbsolutePaths());
+  const items: Array<{ label: string; disabled?: boolean; danger?: boolean; separator?: boolean; run?: () => void }> = [];
+  if (isDir) {
+    for (const kind of CREATABLE_DOCUMENT_KINDS) {
+      items.push({ label: t(kind.labelKey), run: () => { void createEntryInDirectory(parentDir, "document", kind.defaultName); } });
+    }
+    items.push({ label: t("新建文件夹"), run: () => { void createEntryInDirectory(parentDir, "directory", t("新建文件夹")); } });
+    items.push({ separator: true, label: "" });
+  }
+  const renameLabel = blockReasonLabel(blocked, t("重命名"));
+  items.push({ label: renameLabel, disabled: blocked, run: () => { void renameEntry(entryPath); } });
+  items.push({ separator: true, label: "" });
+  const deleteLabel = blockReasonLabel(blocked, t("删除（移入回收站）"));
+  items.push({ label: deleteLabel, disabled: blocked, danger: true, run: () => { void deleteEntry(entryPath); } });
+  // 中文：插入本地图片只在「当前有文档」时可用——它要落到**当前文档**的 assets/ 下，
+  //       没有活动文档就没有落点。灰掉而非隐藏：让用户知道这是"先打开文档"而不是"没这功能"。
+  // English: Insert-local-image is available only with a document open — it lands in the **active
+  //          document's** assets/, so with no document there is no destination. Greyed out rather than
+  //          hidden, so the user reads "open a document first" instead of "this feature does not exist".
+  const noDocument = state().baseDir === null;
+  items.push({
+    label: noDocument ? tf("{label}（需先打开文档）", { label: t("插入本地图片…") }) : t("插入本地图片…"),
+    disabled: noDocument,
+    run: () => { void insertLocalImage(); }
+  });
+  return items;
+}
+
+/** @lang zh-CN 被「已打开」拦下时给菜单项加上可读的原因，避免用户对着灰项猜。入参已是译文，本函数只负责拼接。 / @lang en When blocked by "is open", annotate the menu item with a readable reason so the user need not guess at a greyed entry. The argument is already translated; this function only composes. */
+function blockReasonLabel(blocked: boolean, label: string): string {
+  return blocked ? tf("{label}（正被打开，请先关闭标签）", { label }) : label;
+}
+
+/**
+ * @lang zh-CN
+ * 在指定坐标弹出树条目右键菜单。
+ *
+ * 明确定位为**唯一管理入口**（原型 v1 §③ 定案）：外壳已全局 `preventDefault` 原生右键菜单，
+ * 所以这里不会与 WebView2 的默认菜单冲突；HugeRTE 编辑区内的右键由其自身的
+ * `contextmenu_never_use_native` 选项管辖，两处互不干扰。
+ * @lang en
+ * Open the tree-entry context menu at the given coordinates.
+ *
+ * Deliberately the **only management entry** (prototype v1 §3 decision): the shell already
+ * `preventDefault`s the native context menu globally, so this cannot collide with WebView2's default
+ * menu; right-clicks inside the HugeRTE editing area are governed by its own
+ * `contextmenu_never_use_native` option, and the two never interfere.
+ */
+function openTreeMenu(event: MouseEvent, entryPath: string, isDir: boolean): void {
+  event.preventDefault();
+  event.stopPropagation();
+  closeTreeMenu();
+  selectedTreePath = entryPath;
+  renderTreeSelection();
+
+  const menu = document.createElement("div");
+  menu.className = "tree-menu";
+  menu.setAttribute("role", "menu");
+  for (const definition of buildTreeMenuItems(entryPath, isDir)) {
+    if (definition.separator) {
+      const separator = document.createElement("div");
+      separator.className = "tree-menu__sep";
+      menu.appendChild(separator);
+      continue;
+    }
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = `tree-menu__item${definition.danger ? " tree-menu__item--danger" : ""}`;
+    item.textContent = definition.label;
+    item.setAttribute("role", "menuitem");
+    if (definition.disabled) item.disabled = true;
+    else item.addEventListener("click", () => { closeTreeMenu(); definition.run?.(); });
+    menu.appendChild(item);
+  }
+  // 中文：先入 DOM 再测量，否则拿不到尺寸——用视口边界夹取，避免菜单溢出屏幕外。
+  // English: Must be in the DOM before measuring or it has no size — clamp to the viewport so the menu
+  //          cannot spill off-screen.
+  document.body.appendChild(menu);
+  const rect = menu.getBoundingClientRect();
+  const left = Math.min(event.clientX, window.innerWidth - rect.width - 8);
+  const top = Math.min(event.clientY, window.innerHeight - rect.height - 8);
+  menu.style.left = `${Math.max(8, left)}px`;
+  menu.style.top = `${Math.max(8, top)}px`;
+  activeTreeMenu = menu;
+  document.addEventListener("mousedown", handleTreeMenuOutsideClick, true);
+  document.addEventListener("keydown", handleTreeMenuKeyDown, true);
+  // 中文：登记为活动浮层——编辑 iframe 内的点击经 activeFloaterCloser 关闭本菜单（iframe 缺口同法修补）。
+  // English: Register as the active floater so a click inside the editor iframe closes this menu through
+  //          activeFloaterCloser (the same iframe-gap remedy used elsewhere).
+  activeFloaterCloser = closeTreeMenu;
+  menu.querySelector<HTMLButtonElement>(".tree-menu__item:not(:disabled)")?.focus();
+}
+
+/** @lang zh-CN 全部已打开文档的绝对路径（供管理操作的作用域提示）。 / @lang en Absolute paths of every open document (for the management hint). */
+function openDocumentAbsolutePaths(): string[] {
+  return tabs
+    .map((tab) => tab.document.path)
+    .filter((path): path is string => typeof path === "string" && path !== "")
+    .map((path) => normalizeWindowsPath(path));
+}
+
+/**
+ * @lang zh-CN
+ * 新建条目（文件夹或文档）后重绘并提示。文档类新建成功后直接打开它——用户点"新建文档"
+ * 的意图就是立刻开始写，多一步双击是多余的。
+ * @lang en
+ * Create an entry (folder or document), then re-render and report. A newly created document is opened
+ * immediately — clicking "new document" means "start writing now", so requiring a double click would be
+ * a wasted step.
+ */
+async function createEntryInDirectory(parentDir: string, kind: "directory" | "document", defaultName: string): Promise<void> {
+  const name = await promptForEntryName(explorerTree, defaultName);
+  if (!name) return;
+  try {
+    if (kind === "directory") {
+      await invoke<string>("create_explorer_directory", { parentDir, name });
+      expandedDirs.add(parentDir);
+      setStatus(tf("已新建文件夹 {name}", { name }));
+    } else {
+      const created = await invoke<string>("create_explorer_document", {
+        parentDir,
+        name,
+        content: initialContentForNewDocument(name)
+      });
+      expandedDirs.add(parentDir);
+      setStatus(tf("已新建文档 {name}", { name }));
+      await renderExplorerTree();
+      await openFromPath(created);
+      return;
+    }
+  } catch (error) {
+    setStatus(formatError(error));
+  }
+  await renderExplorerTree();
+}
+
+/**
+ * @lang zh-CN
+ * 重命名条目（同目录内改名，绝不移动）。就地编辑：把该行的名字换成输入框。
+ *
+ * 输入框插在行内而非弹窗——原型 v1 §⑤ 定案。若该行此刻不在 DOM 中（例如切换了目录），
+ * 退回到无初始值的行内输入会无处可放，因此先确保条目可见再改名。
+ * @lang en
+ * Rename an entry (within its directory, never moving it). Inline editing: the row's name becomes an
+ * input.
+ *
+ * The input goes inside the row rather than a dialog (prototype v1 §5 decision). If the row is not in
+ * the DOM right now (say the directory changed), there is nowhere to place the input, so make the entry
+ * visible first.
+ */
+async function renameEntry(entryPath: string): Promise<void> {
+  const parentDir = parentPath(entryPath) ?? explorerRootPath;
+  const currentName = pathLeafName(entryPath);
+  const row = explorerTree.querySelector<HTMLElement>(`.tree__row[data-path="${CSS.escape(entryPath)}"]`);
+  const host = row ?? explorerTree;
+  const newName = await promptForEntryName(host, currentName);
+  if (!newName || newName === currentName) return;
+  try {
+    const renamed = await invoke<string>("rename_explorer_entry", { parentDir, name: currentName, newName });
+    setStatus(tf("已重命名为 {name}", { name: newName }));
+    // 中文：重命名后把选中切到新路径，避免旧的 selectedTreePath 指向已不存在的条目。
+    // English: Move the selection to the new path so `selectedTreePath` cannot point at an entry that no
+    //          longer exists.
+    selectedTreePath = normalizeWindowsPath(renamed);
+  } catch (error) {
+    setStatus(formatError(error));
+  }
+  await renderExplorerTree();
+}
+
+/**
+ * @lang zh-CN
+ * 删除条目：先确认，再移入回收站。确认文案必须写清「回收站」而不是"删除"，因为用户对
+ * "删除"的第一反应是不可逆——实际可恢复，说清楚能减少一次犹豫。
+ * @lang en
+ * Delete an entry: confirm, then move to the Recycle Bin. The confirmation copy must say "Recycle Bin"
+ * rather than "delete", because a user's first reaction to "delete" is irreversibility — it is actually
+ * recoverable, and saying so removes one moment of hesitation.
+ */
+async function deleteEntry(entryPath: string): Promise<void> {
+  const parentDir = parentPath(entryPath) ?? explorerRootPath;
+  const name = pathLeafName(entryPath);
+  const message = tf("将把 {name} 移入回收站。需要时可以从此电脑的回收站还原。", { name });
+  if (!(await showConfirmModal(message))) return;
+  try {
+    await invoke("delete_explorer_entry", { parentDir, name });
+    setStatus(tf("已将 {name} 移入回收站", { name }));
+    if (selectedTreePath === entryPath) selectedTreePath = null;
+  } catch (error) {
+    setStatus(formatError(error));
+  }
+  await renderExplorerTree();
+}
+
+/**
+ * @lang zh-CN
+ * 插入本地图片（ADR-0007 定案 + 原型 v1 §⑥）：系统选图 → Rust 复制进 `assets/` → 插入相对引用。
+ *
+ * **前端不读图片字节**：复制与落盘全在 Rust 侧流式完成。大图转 base64 会把整份内容压进 JS 字符串，
+ * 而插图是"写一份"、不是预览里的"看一张"。
+ *
+ * 插入前先刷新预览镜像（`restoreOriginalAssets`）：编辑器里显示的是内存改写过的 data URI，
+ * 直接插进去会把内联数据写进文档——必须确保插入操作只与相对路径打交道。
+ * @lang en
+ * Insert a local image (ADR-0007 decision + prototype v1 §6): system picker → Rust copies into
+ * `assets/` → insert the relative reference.
+ *
+ * **The frontend never reads image bytes**: copying and writing happen streamed in Rust. Base64-encoding
+ * a large image would cram the payload into a JS string, and inserting is "writing one file", not
+ * "showing one" as in a preview.
+ *
+ * The display mirror is refreshed first (`restoreOriginalAssets`): what the editor shows are data URIs
+ * rewritten in memory, and inserting from that state would write inline data into the document — the
+ * insert must deal only in relative paths.
+ */
+async function insertLocalImage(): Promise<void> {
+  const documentDir = state().baseDir;
+  if (!documentDir) {
+    setStatus(t("请先打开或保存一个文档，再插入图片。"));
+    return;
+  }
+  try {
+    const result = await invoke<{ path: string; fileName: string; relativePath: string } | null>(
+      "insert_local_image",
+      { documentDir }
+    );
+    if (!result) return;
+    // 中文：插入前把编辑器里的内联 data URI 还原为原始相对路径，避免把 base64 写进文档。
+    // English: Restore the editor's inline data URIs to their original relative paths before inserting,
+    //          so base64 never ends up in the document.
+    restoreOriginalAssets();
+    editor?.insertContent(`<img src="${result.relativePath}" alt="">`);
+    editor?.nodeChanged();
+    setStatus(tf("已插入图片 {name}（{relativePath}）", { name: result.fileName, relativePath: result.relativePath }));
+    // 中文：插入后刷新树，让用户看到新建的 assets/ 与图片——否则会怀疑"到底存哪了"。
+    // English: Refresh the tree afterwards so the user sees the new assets/ and image — otherwise they
+    //          wonder where it actually went.
+    await renderExplorerTree();
+  } catch (error) {
+    setStatus(formatError(error));
+  }
+}
+
+/**
+ * @lang zh-CN
+ * 通过系统目录对话框设定工作目录（ADR-0007 方案 C 的作用域来源）。 *
+ * 路径由原生对话框产生并已 canonicalize；前端拿不到"自己指定一个路径"的机会。设定成功后
+ * 把浏览根切到工作目录——用户刚选了一个项目根，紧接着当然想看它。
+ * @lang en
+ * Set the working directory through the system directory picker (a scope source under ADR-0007
+ * option C).
+ *
+ * The path originates in the native dialog and is already canonicalized; the frontend never gets a
+ * chance to supply one. On success the browsing root switches to the working directory — having just
+ * picked a project root, the user naturally wants to see it.
+ */
+async function chooseWorkingDirectory(): Promise<void> {
+  try {
+    const chosen = await invoke<string | null>("choose_working_directory");
+    if (!chosen) return;
+    workingDirectoryPath = normalizeWindowsPath(chosen);
+    localStorage.setItem(WORKING_DIRECTORY_KEY, workingDirectoryPath);
+    setStatus(tf("工作目录已设为 {name}", { name: pathLeafName(workingDirectoryPath) }));
+    await setExplorerRoot(workingDirectoryPath);
+  } catch (error) {
+    setStatus(formatError(error));
+  }
+}
+
+/**
+ * @lang zh-CN
+ * 启动时恢复持久化的工作目录，并把它同步给 Rust 写作用域状态。
+ *
+ * **两侧都要设**：前端这份用于 UI（根来源标签），Rust 那份用于授权判定。只设前端会导致
+ * 「看起来在工作目录里但保存被拒」，只设 Rust 则标签显示错误——两者必须一致。
+ * @lang en
+ * Restore the persisted working directory at startup and sync it into the Rust write-scope state.
+ *
+ * **Both sides must be set**: the frontend copy drives the UI (root-source label), the Rust copy drives
+ * authorisation. Setting only the frontend yields "it looks like I'm in the working directory but saving
+ * is refused"; setting only Rust makes the label wrong — the two must agree.
+ */
+async function restoreWorkingDirectory(): Promise<void> {
+  const saved = localStorage.getItem(WORKING_DIRECTORY_KEY);
+  if (!saved) return;
+  try {
+    // 中文：`set_working_directory` 会 canonicalize 并在目录已失效时报错——正好当作有效性校验，
+    //       失效则清掉持久化值（对齐 ADR-0004 的失效语义：不静默保留死路径）。
+    // English: `set_working_directory` canonicalizes and errors when the directory is gone — that doubles
+    //          as a validity check; on failure the persisted value is cleared (matching ADR-0004's
+    //          invalidation semantics: never silently keep a dead path).
+    const applied = await invoke<string | null>("set_working_directory", { absolutePath: saved });
+    if (applied) workingDirectoryPath = normalizeWindowsPath(applied);
+  } catch {
+    localStorage.removeItem(WORKING_DIRECTORY_KEY);
+    workingDirectoryPath = "";
+  }
+}
+
+/**
+ * @lang zh-CN
+ * 把「当前打开文档集合」上报给 Rust（供"已打开文档禁止重命名/删除"的权威判定）。
+ *
+ * 先清空再整体上报是有意的：`sync_open_documents` 接收完整集合而非增量，天然幂等，
+ * 不会因为漏发一次关闭事件而永久记住一个已关闭的文件。
+ * @lang en
+ * Report the "currently open documents" set to Rust (the authoritative basis for "an open document
+ * cannot be renamed/deleted").
+ *
+ * Clearing then reporting the whole set is deliberate: `sync_open_documents` takes a complete set rather
+ * than a delta, so it is naturally idempotent and cannot permanently remember a closed file because a
+ * close event was missed.
+ */
+function syncOpenDocumentsToNative(): void {
+  if (!isTauriRuntime) return;
+  const paths = openDocumentAbsolutePaths();
+  void invoke("sync_open_documents", { paths }).catch(() => undefined);
 }
 
 /**
@@ -3754,6 +4264,15 @@ let pendingDrafts: DraftRecord[] = [];
  * silent (the session is not a critical path, the same policy as recent files).
  */
 function persistSession(): void {
+  // 中文：Tab 结构一变就同步"已打开集合"给原生侧——`persistSession` 正是这类变化的统一出口
+  //       （打开/关闭/切换/固定/改名/另存为），挂在这里比在每个调用点重复更可靠。
+  //       放在 `isTauriRuntimeCheck` 之前：浏览器验证模式下它是空操作（函数内部自守卫）。
+  // English: Sync the "open set" to the native side whenever the tab structure changes —
+  //       `persistSession` is the single outlet for exactly those changes (open/close/switch/pin/
+  //       rename/save-as), so hooking here is more reliable than repeating it at each call site.
+  //       Placed before `isTauriRuntimeCheck`: it is a no-op in browser verification mode (the
+  //       function guards itself).
+  syncOpenDocumentsToNative();
   if (!isTauriRuntimeCheck()) return;
   if (!sessionRestoreEnabled) {
     void invoke("session_clear").catch(() => undefined);

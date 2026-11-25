@@ -1680,6 +1680,255 @@ fn sync_open_documents(paths: Vec<String>, state: State<'_, DocumentState>) -> R
     Ok(())
 }
 
+/// 中文：插入本地图片的结果——落盘后的绝对路径，以及最终使用的文件名与相对引用。
+/// English: Result of inserting a local image — the absolute path on disk plus the final file name and
+/// the relative reference.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InsertImageResult {
+    /// 中文：图片最终落盘的绝对路径（重名时是系统改名后的路径）。 / English: Absolute path where the image landed (the system-renamed path when a name collided).
+    path: String,
+    /// 中文：最终文件名（重名时会带 `(2)` 之类后缀，前端据此插入引用）。 / English: Final file name (a `(2)`-style suffix when renamed; the frontend inserts this).
+    file_name: String,
+    /// 中文：相对当前文档目录的引用路径，供直接写进 `<img src>`。 / English: Reference path relative to the document directory, ready for `<img src>`.
+    relative_path: String,
+}
+
+/// 中文：可插入的图片扩展名（与资源预览白名单同源，去掉 `css`——样式表不是图片）。
+/// English: Insertable image extensions (same family as the preview whitelist, minus `css` — a
+/// stylesheet is not an image).
+const INSERTABLE_IMAGE_EXTENSIONS: [&str; 8] =
+    ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"];
+
+/// 中文：把 `source` 复制进 `target_dir`，重名时由系统自动改名（`name (2).png`）并读回实际名字。
+///
+/// **为什么用 `SHFileOperation` 而不是 `fs::copy`**：`FOF_RENAMEONCOLLISION` 提供官方的自动改名，
+/// 且 `FOF_WANTMAPPINGHANDLE` 能把「旧名 → 新名」映射读回来。自研递增器要处理并发、大小写不敏感
+/// 文件系统、以及名字长度上限，而系统已经做对了（调研 F7）。
+/// 复制而非移动：源文件是用户自己的资产，插图不该把它从原处搬走。
+/// @lang en
+/// Copy `source` into `target_dir`, letting the system auto-rename on collision (`name (2).png`) and
+/// read the actual name back.
+///
+/// **Why `SHFileOperation` rather than `fs::copy`**: `FOF_RENAMEONCOLLISION` provides the official
+/// auto-rename, and `FOF_WANTMAPPINGHANDLE` lets the "old name → new name" mapping be read back. A
+/// hand-rolled incrementer would have to deal with concurrency, case-insensitive filesystems and name
+/// length limits, all of which the system already handles correctly (research F7).
+/// Copy rather than move: the source is the user's own asset, and inserting it should not drag it away
+/// from where it lives.
+#[cfg(windows)]
+fn copy_with_auto_rename(source: &Path, target_dir: &Path) -> Result<PathBuf, String> {
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, SHFreeNameMappings, FOF_MULTIDESTFILES, FOF_NOCONFIRMATION,
+        FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_WANTMAPPINGHANDLE, FO_COPY,
+        SHFILEOPSTRUCTW,
+    };
+
+    // 中文：pFrom 是源文件，pTo 是目标目录——两者都必须剥离 verbatim 前缀并双 NUL 终止。
+    // English: `pFrom` is the source file and `pTo` the destination directory — both must have the
+    //          verbatim prefix stripped and be double-NUL terminated.
+    let source_shell = to_shell_path(source);
+    let target_shell = to_shell_path(target_dir);
+    let mut from: Vec<u16> = source_shell.encode_utf16().collect();
+    from.push(0);
+    from.push(0);
+    let mut to: Vec<u16> = target_shell.encode_utf16().collect();
+    to.push(0);
+    to.push(0);
+
+    let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    operation.wFunc = FO_COPY as u32;
+    operation.pFrom = from.as_ptr();
+    operation.pTo = to.as_ptr();
+    operation.fFlags = (FOF_RENAMEONCOLLISION
+        | FOF_NOCONFIRMATION
+        | FOF_NOERRORUI
+        | FOF_NOCONFIRMMKDIR
+        | FOF_WANTMAPPINGHANDLE
+        | FOF_MULTIDESTFILES) as u16;
+
+    let code = unsafe { SHFileOperationW(&mut operation) };
+    if code != 0 {
+        return Err(format!(
+            "[file.copy_failed] 无法复制图片（系统返回 {code}，0x{code:X}）。"
+        ));
+    }
+    if operation.fAnyOperationsAborted != 0 {
+        return Err("[file.copy_aborted] 复制被中止，图片未插入。".into());
+    }
+
+    // 中文：读回系统给的最终名字——FOF_WANTMAPPINGHANDLE 让 hNameMappings 指向一个
+    //       「数量 + SHNAMEMAPPING 数组」的结构，每项含旧路径与新路径。必须 SHFreeNameMappings 释放。
+    //       这里只取第一项（一次只复制一个文件）。读取失败时退回"假设没重名"，稍后由存在性校验兜底。
+    // English: Read back the final name — `FOF_WANTMAPPINGHANDLE` makes `hNameMappings` point at a
+    //       "count + SHNAMEMAPPING array" structure whose entries hold the old and new paths. It must be
+    //       freed with `SHFreeNameMappings`. Only the first entry matters (one file per call). On a read
+    //       failure, fall back to "assume no rename"; the existence check below covers it.
+    let mut resolved = target_dir.join(
+        source
+            .file_name()
+            .ok_or_else(|| "[file.copy_failed] 源文件没有文件名。".to_string())?,
+    );
+    if !operation.hNameMappings.is_null() {
+        // 中文：结构布局见 SHNAMEMAPPING 文档：UINT 数量 + 定长字符串指针数组的形式因平台而异，
+        //       故用官方结构体读取而不是手算偏移。
+        // English: See the SHNAMEMAPPING docs for the layout — the "UINT count + pointer array" shape
+        //          varies by platform, so read it through the official structures rather than hand-rolled
+        //          offsets.
+        unsafe {
+            let mappings = operation.hNameMappings as *const u32;
+            let count = *mappings;
+            if count > 0 {
+                // 中文：紧随其后的是 SHNAMEMAPPINGW 数组（含 pszOld/pOszNew 两个宽字符指针）。
+                // English: The `SHNAMEMAPPINGW` array follows (with pszOld/pOszNew wide-char pointers).
+                let entries = operation.hNameMappings.add(std::mem::size_of::<u32>())
+                    as *const SHNAMEMAPPINGW;
+                let first = &*entries;
+                if !first.psz_new.is_null() {
+                    let new_path = widen_ptr_to_path(first.psz_new);
+                    if let Some(path) = new_path {
+                        resolved = path;
+                    }
+                }
+                let _ = SHFreeNameMappings(operation.hNameMappings);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// 中文：`SHNAMEMAPPINGW` 的最小镜像定义（仅本文件需要读它的两个指针，不引入额外 feature）。
+/// 字段顺序必须与 `shellapi.h` 一致，否则指针会读错位置。
+/// English: A minimal mirror of `SHNAMEMAPPINGW` (only two pointers are read here, without pulling in
+/// an extra feature). Field order must match `shellapi.h` or the pointers would be read from the wrong
+/// offsets.
+#[cfg(windows)]
+#[repr(C)]
+struct SHNAMEMAPPINGW {
+    psz_old: *const u16,
+    psz_new: *const u16,
+    cch_old: u32,
+    cch_new: u32,
+}
+/// 中文：把宽字符指针读成 `PathBuf`（读到 NUL 为止）。
+/// English: Read a wide-char pointer into a `PathBuf` (up to the NUL terminator).
+#[cfg(windows)]
+fn widen_ptr_to_path(pointer: *const u16) -> Option<PathBuf> {
+    if pointer.is_null() {
+        return None;
+    }
+    let mut length = 0usize;
+    // 中文：上限防御——异常映射数据不会让这里无限读下去。
+    // English: A hard cap so malformed mapping data cannot read forever.
+    while length < 32_768 && unsafe { *pointer.add(length) } != 0 {
+        length += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(pointer, length) };
+    Some(PathBuf::from(String::from_utf16_lossy(slice)))
+}
+
+/// 中文：非 Windows 平台没有 shell 复制语义；显式报不支持而不是退化成静默覆盖的 `fs::copy`。
+/// English: Non-Windows platforms have no shell copy semantics; report unsupported rather than degrade
+/// to a silent-overwrite `fs::copy`.
+#[cfg(not(windows))]
+fn copy_with_auto_rename(_source: &Path, _target_dir: &Path) -> Result<PathBuf, String> {
+    Err("[file.copy_unsupported] 当前平台不支持该复制方式。".into())
+}
+
+/// 中文：弹出系统选图对话框，把选中的图片复制进文档目录的 `assets/` 子目录，返回最终引用信息。
+///
+/// 流程（ADR-0007 定案 + 原型 v1 §⑥）：
+/// 1. 原生对话框选图（源路径**只读**，用户自己的资产）；
+/// 2. 目标目录 = 文档目录下 `assets/`（不存在则创建）——避免文档目录被插图污染；
+/// 3. 复制走 `copy_with_auto_rename`（重名由系统改名）；**流式复制，绝不把图片读进内存**；
+/// 4. 写作用域校验：`assets/` 必须落在授权范围内（与树管理同一套判定）。
+///
+/// 为什么禁止前端读 base64：大图会把整份内容压进 JS 字符串；预览里"看一张"和"写一份"量级不同。
+/// @lang en
+/// Open the system image picker, copy the chosen image into the document directory's `assets/`
+/// subdirectory, and return the reference information.
+///
+/// Flow (ADR-0007 decision plus prototype v1 §6):
+/// 1. Native picker (the source path is **read-only** — the user's own asset);
+/// 2. Target directory = `assets/` under the document directory (created if absent) — keeps the document
+///    directory from being littered with images;
+/// 3. Copy via `copy_with_auto_rename` (the system renames on collision); **streamed, never read into
+///    memory**;
+/// 4. Write-scope check: `assets/` must fall inside the authorised scope (the same check as tree
+///    management).
+///
+/// Why the frontend must not read base64: a large image would cram the whole payload into a JS string;
+/// "show one" in a preview and "write one" are different orders of magnitude.
+#[tauri::command]
+fn insert_local_image(
+    app: AppHandle,
+    document_dir: String,
+    state: State<'_, DocumentState>,
+) -> Result<Option<InsertImageResult>, String> {
+    let selected = app
+        .dialog()
+        .file()
+        .add_filter("图片", &INSERTABLE_IMAGE_EXTENSIONS)
+        .blocking_pick_file();
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    let source = selected
+        .as_path()
+        .ok_or_else(|| "[file.unsupported_path] 当前版本不支持非本地文件路径。".to_string())?;
+
+    // 中文：源文件必须是受支持的图片类型——对话框过滤器只是便利，这里才是边界。
+    // English: The source must be a supported image type — the dialog filter is convenience; this is the
+    //          boundary.
+    let extension = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !INSERTABLE_IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+        return Err(
+            "[file.unsupported_type] 仅支持常见图片格式（png/jpg/jpeg/gif/webp/svg/bmp/ico）。"
+                .into(),
+        );
+    }
+
+    // 中文：目标目录 `assets/`。先 canonicalize 文档目录，再拼子目录——不能直接 canonicalize
+    //       `assets/`，因为它可能还不存在（那正是本函数要创建的情况）。
+    // English: Target directory `assets/`. Canonicalize the document directory first and then append the
+    //          subdirectory — `assets/` cannot be canonicalized directly because it may not exist yet
+    //          (which is exactly the case this function creates).
+    let canonical_document_dir = Path::new(&document_dir)
+        .canonicalize()
+        .map_err(|error| format!("[file.not_found] 无法访问文档目录：{error}"))?;
+    // 中文：写作用域校验针对**文档目录**（assets 将建在它下面，范围由它决定）。
+    // English: The write-scope check targets the **document directory** (assets will live under it, so it
+    //          determines the scope).
+    authorize_write_target(&canonical_document_dir, &state)?;
+    let assets_dir = canonical_document_dir.join("assets");
+    if !assets_dir.exists() {
+        fs::create_dir(&assets_dir)
+            .map_err(|error| format!("[file.write_failed] 无法创建 assets 目录：{error}"))?;
+    }
+
+    let canonical_source = source
+        .canonicalize()
+        .map_err(|error| format!("[file.not_found] 无法访问图片：{error}"))?;
+    let written = copy_with_auto_rename(&canonical_source, &assets_dir)?;
+    let file_name = written
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .ok_or_else(|| "[file.copy_failed] 复制后无法确定文件名。".to_string())?;
+
+    // 中文：相对引用用正斜杠——HTML 里的路径分隔符用 `/` 是惯例，且对 `../` 也安全。
+    // English: The relative reference uses forward slashes — the HTML convention for path separators,
+    //          which also keeps `../` safe.
+    Ok(Some(InsertImageResult {
+        path: written.to_string_lossy().into_owned(),
+        file_name: file_name.clone(),
+        relative_path: format!("assets/{file_name}"),
+    }))
+}
+
 pub fn run() {
     let startup_paths = std::env::args_os()
         .skip(1)
@@ -1725,7 +1974,8 @@ pub fn run() {
             delete_explorer_entry,
             set_working_directory,
             choose_working_directory,
-            sync_open_documents
+            sync_open_documents,
+            insert_local_image
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");

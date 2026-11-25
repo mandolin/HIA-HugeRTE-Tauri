@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import mainSource from "./main.ts?raw";
 import documentSource from "./document.ts?raw";
+import explorerManagementSource from "./ui/explorer-management.ts?raw";
 import { enDictionary, t, tf } from "./ui/strings";
 
 /**
@@ -15,7 +16,7 @@ import { enDictionary, t, tf } from "./ui/strings";
  * (menu copy after switching) live in the browser probe (see the W-hrt-P15 ledger).
  */
 
-/** @lang zh-CN 从源码文本提取 t("...") / tf("...") 的键，并做转义还原（反斜杠与引号）。 / @lang en Extract t("…")/tf("…") keys from source text, unescaping backslashes and quotes. */
+/** @lang zh-CN 从源码文本提取 t("...") / tf("...") 的键，并做转义还原（反斜杠与引号）。另补抓「标签表」里的文案键——资源树管理的菜单文案集中在 `CREATABLE_DOCUMENT_KINDS`，以纯字符串声明后再经 `t()` 取词，逐字面量扫 t() 会漏掉它们。 / @lang en Extract t("…")/tf("…") keys from source text, unescaping backslashes and quotes. Also picks up label-table keys — the explorer management menu copy lives in `CREATABLE_DOCUMENT_KINDS` as plain string declarations translated later via `t()`, which a literal-only t() scan would miss. */
 function extractKeys(source: string): string[] {
   const keys: string[] = [];
   const pattern = /\b(?:t|tf)\("((?:[^"\\]|\\.)*)"(?:,\s*\{[^}]*\})?\)/g;
@@ -29,12 +30,20 @@ function extractKeys(source: string): string[] {
     //       %APPDATA%HIA — caught by the coverage test on 2026-11-18).
     keys.push(JSON.parse('"' + match[1] + '"'));
   }
+  // 中文：补抓标签表（`labelKey: "..."`）——这些键由 `t(kind.labelKey)` 间接取词，正则扫不到。
+  //       只针对 `labelKey:` 这一特定字段名，避免把任意字符串都当成文案键。
+  // English: Additionally capture label tables (`labelKey: "..."`) — those keys are translated
+  //       indirectly via `t(kind.labelKey)`, invisible to the literal scan. Restricted to the
+  //       `labelKey:` field name so arbitrary strings are not mistaken for copy keys.
+  for (const match of source.matchAll(/\blabelKey:\s*"((?:[^"\\]|\\.)*)"/g)) {
+    keys.push(JSON.parse('"' + match[1] + '"'));
+  }
   return keys;
 }
 
 describe("i18n 字典覆盖（W-hrt-P15）", () => {
   const en = enDictionary();
-  const keys = [...extractKeys(mainSource), ...extractKeys(documentSource)];
+  const keys = [...extractKeys(mainSource), ...extractKeys(documentSource), ...extractKeys(explorerManagementSource)];
 
   it("每个使用的键都有英译（缺失即英文界面回退中文）", () => {
     const missing = keys.filter((key) => en[key] === undefined);

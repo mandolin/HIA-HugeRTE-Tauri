@@ -242,6 +242,32 @@ const EN: Record<string, string> = {
   // 状态消息（编辑/保存/打开/关闭）
   "已打开": "Opened",
   "Markdown 与纯文本文档的编辑通道尚未启用。当前版本打开它们会破坏原文，故已拒绝打开。": "Editing Markdown and plain-text documents is not enabled yet. Opening them in this version would damage the file, so the open was refused.",
+  // 中文：资源树管理操作（W-hrt-P17）。「回收站」一律译作 Recycle Bin —— Windows 系统术语，
+  //       用户能在自己的系统里直接对上。
+  // English: Explorer management operations (W-hrt-P17). "回收站" is always "Recycle Bin" — the Windows
+  //          system term, so the user can match it directly in their own system.
+  "工作目录": "Working folder",
+  "文档目录": "Document folder",
+  "设定工作目录…": "Set working folder…",
+  "回到文档目录": "Back to document folder",
+  "回到工作目录": "Back to working folder",
+  "新建文件夹": "New folder",
+  "新建 HTML 文档": "New HTML document",
+  "新建 Markdown 文档": "New Markdown document",
+  "新建文本文档": "New text document",
+  "重命名": "Rename",
+  "删除（移入回收站）": "Delete (move to Recycle Bin)",
+  "{label}（正被打开，请先关闭标签）": "{label} (currently open — close its tab first)",
+  "已新建文件夹 {name}": "Folder created: {name}",
+  "已新建文档 {name}": "Document created: {name}",
+  "已重命名为 {name}": "Renamed to {name}",
+  "将把 {name} 移入回收站。需要时可以从此电脑的回收站还原。": "Move {name} to the Recycle Bin? You can restore it from the Recycle Bin later if needed.",
+  "已将 {name} 移入回收站": "Moved to the Recycle Bin: {name}",
+  "工作目录已设为 {name}": "Working folder set to {name}",
+  "插入本地图片…": "Insert local image…",
+  "{label}（需先打开文档）": "{label} (open a document first)",
+  "请先打开或保存一个文档，再插入图片。": "Open or save a document before inserting an image.",
+  "已插入图片 {name}（{relativePath}）": "Image inserted: {name} ({relativePath})",
   "打开失败：{error}": "Failed to open: {error}",
   "无法打开文件：{error}": "Cannot open the file: {error}",
   "已新建文档": "New document created",

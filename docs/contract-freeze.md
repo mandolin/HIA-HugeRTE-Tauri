@@ -88,6 +88,7 @@ Interface preferences persist in the WebView profile (`localStorage`) under thes
 | `hia-hugerte.language` | Interface language (`zh-Hans` default / `en`) |
 | `hia-hugerte.theme` | Colour theme (`system` default, or one of the built-in theme ids) |
 | `hia-hugerte.font-stack` | Font stack (`system` default / `hia`) |
+| `hia-hugerte.working-directory` | Working directory path (empty/absent = unset). Added in `2.0.0`; a new key, never a repurposed one |
 
 **Evidence**: the read/write sites are centralised in `src/main.ts` and `src/ui/themes.ts`; the constants are asserted by the browser structure probe described in the release evidence and by `src/contract-freeze.test.ts`.
 
