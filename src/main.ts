@@ -377,6 +377,108 @@ function setMenubarMode(mode: MenubarMode): void {
  * toolbar / HugeRTE menus). A standalone function shared by the full-mode buttons and the
  * compact-mode dropdown (W-hrt-P14 F3).
  */
+/**
+ * @lang zh-CN
+ * 应用级快捷键分发（2026-11-20 修复）：契约 §2 承诺 `Ctrl+N/O/S/F` 生效，但此前**只有菜单文字的
+ * 展示**，从未绑定键盘事件——壳层没有 keydown 监听、编辑器 iframe 也只转发了 mousedown，
+ * 因此在编辑区内按 `Ctrl+S` 完全无反应（真实契约违背，被静态断言测试漏检：那条断言只校验
+ * 字符串存在，不校验绑定）。本函数是唯一的分发点，壳层与编辑器 iframe 共用。
+ *
+ * 匹配规则：只认 `Ctrl`（或 macOS 的 `Cmd`）组合，且**忽略 Alt/Shift**——避免与
+ * `Ctrl+Shift+S`（另存为）等未来扩展冲突。命中后 `preventDefault` 阻断 WebView 默认行为
+ * （否则 `Ctrl+S` 会弹出浏览器保存网页对话框）。
+ * @lang en
+ * Application shortcut dispatcher (fixed 2026-11-20): contract §2 promises `Ctrl+N/O/S/F`, but
+ * previously only the **menu label text** existed — no keyboard binding at all (the shell had no
+ * keydown listener, and the editor iframe forwarded only mousedown), so `Ctrl+S` inside the editor
+ * did nothing (a real contract breach the static assertion missed: it only verified the strings,
+ * never the binding). This is the single dispatch point, shared by the shell and the editor iframe.
+ *
+ * Matching: `Ctrl` (or `Cmd` on macOS) only, with **Alt/Shift excluded** — so future extensions such
+ * as `Ctrl+Shift+S` (save as) cannot collide. On a hit, `preventDefault` blocks the WebView default
+ * (otherwise `Ctrl+S` opens the browser's save-page dialog).
+ */
+function handleAppShortcut(event: KeyboardEvent): void {
+  // 中文：组合键必须恰好是 Ctrl（macOS 为 Cmd）且无 Alt/Shift，避免误吞用户输入。
+  // English: The chord must be exactly Ctrl (Cmd on macOS) with no Alt/Shift, so ordinary typing is
+  //          never swallowed.
+  const primary = event.ctrlKey || event.metaKey;
+  if (!primary || event.altKey || event.shiftKey) return;
+
+  // 中文：按键归一化为小写单字符（event.key 在中文输入法下仍返回 's' 等拉丁字母）。
+  // English: Normalise the key to a lowercase single character (event.key still yields 's' etc.
+  //          under CJK input methods).
+  const key = event.key.toLowerCase();
+  const action = PRIMARY_SHORTCUTS[key];
+  if (!action) return;
+
+  event.preventDefault();
+  event.stopPropagation();
+  action();
+}
+
+/**
+ * @lang zh-CN
+ * 主修饰键（Ctrl/Cmd）快捷键的动作表。键为**小写单字符**，与 `handleAppShortcut` 的归一化约定一致。
+ * 动作函数延迟求值（表在模块初始化时建立，而被调用的函数在同一模块中稍后声明）。
+ * @lang en
+ * The primary-modifier (Ctrl/Cmd) shortcut action table. Keys are **lowercase single characters**,
+ * matching the normalisation in `handleAppShortcut`. The actions are resolved lazily (the table is
+ * built at module init while the called functions are declared later in the same module).
+ */
+const PRIMARY_SHORTCUTS: Record<string, () => void> = {
+  n: () => void createDocument(),
+  o: () => void openWithDialog(),
+  s: () => void saveDocument(false),
+  f: () => execEditorCommand("SearchReplace")
+};
+
+/**
+ * @lang zh-CN
+ * 把快捷键监听同时绑定到**壳层文档**与**编辑器 iframe 文档**：编辑器获得焦点时按键事件只在
+ * iframe 内部派发，壳层监听收不到（此前正是这个缺口导致编辑区内 Ctrl+S 失效）。
+ * 两处都用 capture 阶段，确保早于 HugeRTE 自身的按键处理。
+ * 通过 `MutationObserver` 跟踪 iframe 重建（切换界面语言会销毁并重建编辑器实例），
+ * 重建后自动重新绑定，避免"切语言后快捷键再次失效"。
+ * @lang en
+ * Bind the shortcut listener to **both the shell document and the editor iframe document**: when the
+ * editor has focus, key events dispatch only inside the iframe and shell listeners never see them
+ * (exactly the gap that broke Ctrl+S inside the editor). Both use the capture phase so they run
+ * before HugeRTE's own key handling. A `MutationObserver` watches for the iframe being rebuilt
+ * (switching the interface language destroys and recreates the editor instance) and rebinds
+ * automatically, so "shortcuts break again after a language switch" cannot happen.
+ */
+function installShortcutBindings(): void {
+  // 中文：壳层文档监听（一次性安装）。
+  // English: Shell document listener (installed once).
+  window.addEventListener("keydown", handleAppShortcut, true);
+
+  // 中文：已在哪些 iframe 文档上绑定过——用 WeakSet 防重复绑定（重建后的新文档是不同对象，
+  //       会自然重新绑定）。
+  // English: Iframe documents already bound — a WeakSet prevents double binding (a rebuilt document
+  //          is a different object, so it binds naturally).
+  const boundDocuments = new WeakSet<Document>();
+
+  /** @lang zh-CN 尝试给当前编辑器 iframe 绑定快捷键；iframe 不存在或已绑定时为空操作。 / @lang en Bind shortcuts to the current editor iframe; a no-op when absent or already bound. */
+  const bindEditorIframe = (): void => {
+    const frame = document.querySelector<HTMLIFrameElement>("#hugerte-editor_ifr");
+    const doc = frame?.contentDocument;
+    if (!doc || boundDocuments.has(doc)) return;
+    boundDocuments.add(doc);
+    doc.addEventListener("keydown", handleAppShortcut, true);
+  };
+
+  bindEditorIframe();
+
+  // 中文：编辑器实例重建（如切换界面语言）时，iframe 节点被替换——监听 DOM 变化重新绑定。
+  //       观察 body 子树即可覆盖编辑器容器的重建。
+  // English: When the editor instance is rebuilt (e.g. after a language switch) the iframe node is
+  //          replaced — watch the DOM and rebind. Observing the body subtree covers the editor
+  //          container being rebuilt.
+  const observer = new MutationObserver(() => { bindEditorIframe(); });
+  observer.observe(document.body, { childList: true, subtree: true });
+}
+
 function buildAppMenus(): AppMenu[] {
   return [
     {
@@ -4123,6 +4225,13 @@ window.addEventListener("resize", () => {
 //          handler (see toggleSettingsPanel); no binding here.
 
 const isTauriRuntime = "__TAURI_INTERNALS__" in window;
+
+// 中文：安装应用级快捷键（契约 §2：Ctrl+N/O/S/F）。必须早于编辑器初始化——编辑器 iframe 创建后
+//       即需要绑定；同时壳层监听立即生效，保证焦点在工具栏/侧栏时快捷键也可用。
+// English: Install application shortcuts (contract §2: Ctrl+N/O/S/F). Must run before the editor is
+//       initialised — the iframe needs binding as soon as it exists — and the shell listener takes
+//       effect immediately so shortcuts also work while focus is in the toolbar or sidebar.
+installShortcutBindings();
 
 if (!isTauriRuntime) {
   // 中文：浏览器兼容性验证模式下无原生历史存储与设置命令，隐藏设置齿轮（菜单/工具栏中的相应项

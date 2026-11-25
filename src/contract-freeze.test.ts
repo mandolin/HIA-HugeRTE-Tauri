@@ -62,7 +62,30 @@ describe("契约冻结：快捷键（docs/contract-freeze.md §2）", () => {
     expect(mainSource).toContain('shortcut: "Ctrl+S"');
     expect(mainSource).toContain('shortcut: "Ctrl+F"');
   });
-});
+
+  // 中文：2026-11-20 补强——上一条只断言**字符串存在**，结果契约承诺了 Ctrl+N/O/S/F 却从未
+  //       绑定键盘事件（维护者实测编辑区内 Ctrl+S 无反应）。本条断言真实绑定：分发器存在、
+  //       四个动作进入快捷键表、壳层与编辑器 iframe 都挂了监听。
+  // English: 2026-11-20 hardening — the previous assertion only checked the **strings**, so the
+  //       contract promised Ctrl+N/O/S/F while no keyboard binding existed at all (the maintainer
+  //       found Ctrl+S inert inside the editor). This asserts the real binding: the dispatcher
+  //       exists, all four actions sit in the shortcut table, and both the shell and the editor
+  //       iframe carry listeners.
+  it("快捷键已真实绑定（分发器 + 动作表 + 双文档监听）", () => {
+    // 分发器与动作表存在。
+    expect(mainSource).toContain("function handleAppShortcut");
+    expect(mainSource).toContain("const PRIMARY_SHORTCUTS");
+    // 四个动作都进入快捷键表（Ctrl+N/O/S/F）。
+    expect(mainSource).toMatch(/PRIMARY_SHORTCUTS[\s\S]*?n:\s*\(\)\s*=>\s*void createDocument\(\)/);
+    expect(mainSource).toMatch(/PRIMARY_SHORTCUTS[\s\S]*?o:\s*\(\)\s*=>\s*void openWithDialog\(\)/);
+    expect(mainSource).toMatch(/PRIMARY_SHORTCUTS[\s\S]*?s:\s*\(\)\s*=>\s*void saveDocument\(false\)/);
+    expect(mainSource).toMatch(/PRIMARY_SHORTCUTS[\s\S]*?f:\s*\(\)\s*=>\s*execEditorCommand\("SearchReplace"\)/);
+    // 壳层监听 + 编辑器 iframe 监听（后者是 Ctrl+S 在编辑区内生效的关键）。
+    expect(mainSource).toContain('window.addEventListener("keydown", handleAppShortcut, true)');
+    expect(mainSource).toContain('doc.addEventListener("keydown", handleAppShortcut, true)');
+    // 安装点在启动路径上（编辑器初始化之前）。
+    expect(mainSource).toContain("installShortcutBindings();");
+  });});
 
 describe("契约冻结：数据文件（docs/contract-freeze.md §4）", () => {
 
