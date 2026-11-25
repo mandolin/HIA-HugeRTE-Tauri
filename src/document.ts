@@ -1,6 +1,16 @@
 import { t, tf } from "./ui/strings";
+import { DEFAULT_DOCUMENT_EXTENSION, getDocumentFormat, isSupportedDocumentPath } from "./document-format";
 
-export const HTML_DOCUMENT_EXTENSIONS = ["htm", "html"] as const;
+/**
+ * @lang zh-CN
+ * HTML 扩展名常量已迁至 `document-format.ts`（全应用唯一事实源，`W-hrt-P21`）。此处重新导出，
+ * 保持既有导入点与契约测试的引用路径不变；**不要在本文件另立定义**，否则两处白名单会漂移。
+ * @lang en
+ * The HTML extension constant now lives in `document-format.ts` (the single source of truth for the
+ * whole app, `W-hrt-P21`). Re-exported here so existing import sites and contract tests keep
+ * working; **do not define it locally**, or the two whitelists will drift apart.
+ */
+export { HTML_DOCUMENT_EXTENSIONS } from "./document-format";
 
 /**
  * @lang zh-CN
@@ -118,15 +128,32 @@ export function documentFromPayload(payload: DocumentPayload): DocumentState {
   };
 }
 
-/** 只接受本应用第一期明确支持的 HTML 文件扩展名。 */
+/**
+ * @lang zh-CN
+ * 路径是否为 HTML 文档（**仅** `htm`/`html`）。判断委托给 `document-format.ts` 的单一事实源，
+ * 本函数只保留"HTML 专用"这一语义标签——多格式接线时请改用
+ * `getDocumentFormat(path) === "html"` 或更宽泛的 `isSupportedDocumentPath(path)`。
+ * @lang en
+ * Whether the path is an HTML document (**only** `htm`/`html`). Detection is delegated to the single
+ * source of truth in `document-format.ts`; this function only keeps the "HTML-specific" semantic
+ * label — when multi-format wiring lands, use `getDocumentFormat(path) === "html"` or the broader
+ * `isSupportedDocumentPath(path)` instead.
+ */
 export function isSupportedHtmlPath(path: string): boolean {
-  const extension = path.split(".").pop()?.toLowerCase();
-  return extension !== undefined && HTML_DOCUMENT_EXTENSIONS.includes(extension as typeof HTML_DOCUMENT_EXTENSIONS[number]);
+  return isSupportedDocumentPath(path) && getDocumentFormat(path) === "html";
 }
 
-/** 为另存为路径补充默认的 .html 扩展名。 */
+/**
+ * @lang zh-CN
+ * 为另存为路径补充 `.html` 扩展名（保存通道当前仍只写 HTML，故语义保持 HTML 专用）。
+ * 多格式接线后应由 `ensureDocumentExtension` 按文档实际格式补全——届时本函数应退场。
+ * @lang en
+ * Append `.html` to a save-as path (the save channel still writes HTML only, so the semantics stay
+ * HTML-specific). Once multi-format wiring lands, `ensureDocumentExtension` should fill in the
+ * document's actual format instead, and this function retires.
+ */
 export function ensureHtmlExtension(path: string): string {
-  return isSupportedHtmlPath(path) ? path : `${path}.html`;
+  return isSupportedHtmlPath(path) ? path : `${path}.${DEFAULT_DOCUMENT_EXTENSION}`;
 }
 
 /** 从 Windows 路径或其他平台路径中取得适合显示的文件名。 */

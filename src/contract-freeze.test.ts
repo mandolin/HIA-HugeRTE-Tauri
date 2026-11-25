@@ -3,6 +3,8 @@ import mainSource from "./main.ts?raw";
 import stringsSource from "./ui/strings.ts?raw";
 import themesSource from "./ui/themes.ts?raw";
 import documentSource from "./document.ts?raw";
+import formatSource from "./document-format.ts?raw";
+import markdownRenderSource from "./markdown/render.ts?raw";
 import rustSource from "../src-tauri/src/lib.rs?raw";
 
 /**
@@ -85,7 +87,8 @@ describe("契约冻结：快捷键（docs/contract-freeze.md §2）", () => {
     expect(mainSource).toContain('doc.addEventListener("keydown", handleAppShortcut, true)');
     // 安装点在启动路径上（编辑器初始化之前）。
     expect(mainSource).toContain("installShortcutBindings();");
-  });});
+  });
+});
 
 describe("契约冻结：数据文件（docs/contract-freeze.md §4）", () => {
 
@@ -109,10 +112,34 @@ describe("契约冻结：数据文件（docs/contract-freeze.md §4）", () => {
 
 describe("契约冻结：文档格式（docs/contract-freeze.md §1）", () => {
 
-  it("整页拆分不变量与扩展名白名单仍存在", () => {
+  it("整页拆分不变量仍存在", () => {
     expect(documentSource).toContain("export function splitDocumentParts");
     expect(documentSource).toContain("documentPrefix");
     expect(documentSource).toContain("documentSuffix");
-    expect(documentSource).toContain('export const HTML_DOCUMENT_EXTENSIONS = ["htm", "html"] as const;');
+  });
+
+  it("扩展名白名单由单一事实源持有，且 document.ts 不得另立定义", () => {
+    // 中文：W-hrt-P21 起白名单迁至 document-format.ts（单一事实源）。此处同时锁定两件事：
+    //       ① 常量仍在（未静默改名/删除）；② document.ts 只**重新导出**而不自行定义，
+    //       否则两处白名单可能漂移，出现「前端认为可打开、原生拒绝」的错配。
+    // English: Since W-hrt-P21 the whitelist lives in document-format.ts (single source of truth).
+    //       This pins two things: (1) the constant still exists (no silent rename/removal), and
+    //       (2) document.ts only **re-exports** it instead of defining its own copy — otherwise the
+    //       two whitelists can drift, causing "frontend opens it, native refuses it" mismatches.
+    expect(formatSource).toContain('export const HTML_DOCUMENT_EXTENSIONS = ["htm", "html"] as const;');
+    expect(documentSource).toContain('export { HTML_DOCUMENT_EXTENSIONS } from "./document-format";');
+    expect(documentSource).not.toContain('export const HTML_DOCUMENT_EXTENSIONS = ["htm", "html"]');
+  });
+
+  it("Markdown 渲染器保持默认安全配置（html:false 等四项）", () => {
+    // 中文：这条是对「打开的文档是不可信内容」的可执行承诺。任何开启 raw HTML、自动链接、
+    //       排版替换或强制断行的改动都会在此失败——那必须是显式的安全决策，不能是顺手改动。
+    // English: An executable promise that "an opened document is untrusted content". Any change
+    //       enabling raw HTML, auto-linking, typographic substitution or forced line breaks fails
+    //       here — that must be an explicit security decision, never an incidental edit.
+    expect(markdownRenderSource).toContain("html: false");
+    expect(markdownRenderSource).toContain("linkify: false");
+    expect(markdownRenderSource).toContain("typographer: false");
+    expect(markdownRenderSource).toContain("breaks: false");
   });
 });
