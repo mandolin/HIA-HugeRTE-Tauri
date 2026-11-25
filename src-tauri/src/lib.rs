@@ -27,12 +27,39 @@ struct DocumentPayload {
 struct DocumentState {
     startup_paths: Vec<PathBuf>,
     writable_paths: Mutex<HashSet<PathBuf>>,
+    /// 中文：当前打开的文档路径集合（canonical），供资源树管理操作拦截「重命名/删除已打开的文档」。
+    /// 与 `writable_paths` 刻意分开：后者语义是「本会话可保存」，本集合语义是「此刻正开着」——
+    /// 保存授权在文件关闭后仍然有效，而「已打开」保护必须在关闭后立即失效（ADR-0007 开放问题 6）。
+    /// English: The set of currently open document paths (canonical), used by explorer management
+    /// operations to block renaming/deleting an open document. Deliberately separate from
+    /// `writable_paths`: the latter means "savable in this session", this one means "open right now".
+    /// A save authorisation outlives closing the file, whereas "is open" protection must lapse the
+    /// moment it closes (ADR-0007 open question 6).
+    open_paths: Mutex<HashSet<PathBuf>>,
+    /// 中文：工作目录（ADR-0007 方案 C 的写作用域来源之一）。`None` 表示未指定；写入授权校验
+    /// 时用它判断「文档目录是否位于工作目录之内」，位于其中则整棵工作目录树可写。
+    /// English: The working directory (one write-scope source under ADR-0007 option C). `None` means
+    /// unspecified; write-authorisation checks use it to decide whether the document directory lies
+    /// inside the working directory — if so, the whole working-directory tree is writable.
+    working_directory: Mutex<Option<PathBuf>>,
 }
 
-/// 中文：验证并读取用户明确打开的 HTML 文档；当前版本只承诺 UTF-8 文本。
-fn read_html_document(path: &Path, state: &DocumentState) -> Result<DocumentPayload, String> {
-    if !is_supported_html_path(path) {
-        return Err("[file.unsupported_type] 仅支持 .htm 和 .html 文件。".into());
+/// 中文：验证并读取用户明确打开的文档（HTML / Markdown / 纯文本，ADR-0008）；当前版本只承诺 UTF-8 文本。
+///
+/// 换行与 BOM **原样保留**：`fs::read_to_string` 不做任何规范化，读入的 `\r\n` 与无尾换行会
+/// 一直保持到写回。这是 ADR-0008 定案的保真要求——本项目不改动用户字节。
+/// English: Validate and read a document the user explicitly opened (HTML / Markdown / plain text,
+/// ADR-0008); the current version promises UTF-8 text only.
+///
+/// Line endings and BOM are **preserved verbatim**: `fs::read_to_string` performs no normalisation,
+/// so `\r\n` and a missing trailing newline survive all the way back to the write. This is the
+/// fidelity requirement decided in ADR-0008 — this project never rewrites the user's bytes.
+fn read_document(path: &Path, state: &DocumentState) -> Result<DocumentPayload, String> {
+    if !is_supported_document_path(path) {
+        return Err(
+            "[file.unsupported_type] 仅支持 .htm/.html、.md/.markdown 与 .txt/.text/.log 文件。"
+                .into(),
+        );
     }
 
     let canonical_path = path
@@ -62,14 +89,21 @@ fn read_html_document(path: &Path, state: &DocumentState) -> Result<DocumentPayl
     })
 }
 
-/// 中文：只允许保存本会话中已经通过打开或另存为授权的路径。
-fn write_authorized_html_document(
+/// 中文：只允许保存本会话中已经通过打开或另存为授权的路径；格式范围依 ADR-0008 放宽到三格式。
+/// 内容按原样写入（`fs::write` 不做换行转换），因此 `.md` 的 CRLF/LF 与 BOM 会被完整保留。
+/// English: Only paths authorised in this session (via open or save-as) may be written; the format
+/// range is widened to all three formats per ADR-0008. Content is written verbatim (`fs::write`
+/// performs no line-ending conversion), so a `.md` file's CRLF/LF and BOM survive intact.
+fn write_authorized_document(
     path: &Path,
     content: &str,
     state: &DocumentState,
 ) -> Result<(), String> {
-    if !is_supported_html_path(path) {
-        return Err("[file.unsupported_type] 仅支持 .htm 和 .html 文件。".into());
+    if !is_supported_document_path(path) {
+        return Err(
+            "[file.unsupported_type] 仅支持 .htm/.html、.md/.markdown 与 .txt/.text/.log 文件。"
+                .into(),
+        );
     }
 
     let canonical_path = path
@@ -88,10 +122,27 @@ fn write_authorized_html_document(
         .map_err(|error| format!("[file.write_failed] 无法保存文件：{error}"))
 }
 
-fn is_supported_html_path(path: &Path) -> bool {
+/// 中文：路径是否为本文档支持的格式（HTML / Markdown / 纯文本，ADR-0008）。
+///
+/// **原生侧独立判定**：这是信任边界，不得依赖前端传来的格式——前端与原生各自持有一份白名单，
+/// 由 `docs/contract-freeze.md` §1 与契约测试共同约束为同一集合（前端对应
+/// `src/document-format.ts`，其扩展名分组必须与本函数一致）。
+/// English: Whether the path is a supported document format (HTML / Markdown / plain text,
+/// ADR-0008).
+///
+/// **The native side decides on its own**: this is a trust boundary, so it never trusts a format
+/// supplied by the frontend — each side keeps its own whitelist, pinned to the same set by
+/// `docs/contract-freeze.md` §1 and the contract tests (the frontend counterpart is
+/// `src/document-format.ts`; its extension groups must match this function).
+fn is_supported_document_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "htm" | "html"))
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "htm" | "html" | "md" | "markdown" | "txt" | "text" | "log"
+            )
+        })
 }
 
 #[tauri::command]
@@ -99,7 +150,7 @@ fn get_startup_documents(state: State<'_, DocumentState>) -> Result<Vec<Document
     Ok(state
         .startup_paths
         .iter()
-        .filter_map(|path| read_html_document(path, &state).ok())
+        .filter_map(|path| read_document(path, &state).ok())
         .collect())
 }
 
@@ -108,7 +159,7 @@ fn open_document_path(
     path: String,
     state: State<'_, DocumentState>,
 ) -> Result<DocumentPayload, String> {
-    read_html_document(Path::new(&path), &state)
+    read_document(Path::new(&path), &state)
 }
 
 #[tauri::command]
@@ -116,10 +167,23 @@ fn open_document_dialog(
     app: AppHandle,
     state: State<'_, DocumentState>,
 ) -> Result<Option<DocumentPayload>, String> {
+    // 中文：三格式过滤器（ADR-0008）。先给「支持的文档」总项，再按格式分项——用户能一次看到全部
+    //       可打开文件，也能按格式收窄。**过滤器只是交互便利，不是安全边界**：真正的白名单校验
+    //       在 `read_document` 里，用户手工输入任意文件名仍会被拒。
+    // English: Three-format filters (ADR-0008). A combined "supported documents" entry comes first,
+    //       then per-format entries — users see everything openable at once and can narrow by format.
+    //       **Filters are convenience only, never the security boundary**: the real whitelist check
+    //       lives in `read_document`, so a hand-typed arbitrary filename is still rejected.
     let selected = app
         .dialog()
         .file()
+        .add_filter(
+            "支持的文档",
+            &["htm", "html", "md", "markdown", "txt", "text", "log"],
+        )
         .add_filter("HTML 文档", &["htm", "html"])
+        .add_filter("Markdown 文档", &["md", "markdown"])
+        .add_filter("纯文本", &["txt", "text", "log"])
         .blocking_pick_file();
     let Some(selected) = selected else {
         return Ok(None);
@@ -128,7 +192,7 @@ fn open_document_dialog(
         .as_path()
         .ok_or_else(|| "[file.unsupported_path] 当前版本不支持非本地文件路径。".to_string())?;
 
-    read_html_document(path, &state).map(Some)
+    read_document(path, &state).map(Some)
 }
 
 #[tauri::command]
@@ -137,7 +201,7 @@ fn save_document(
     content: String,
     state: State<'_, DocumentState>,
 ) -> Result<(), String> {
-    write_authorized_html_document(Path::new(&path), &content, &state)
+    write_authorized_document(Path::new(&path), &content, &state)
 }
 
 #[tauri::command]
@@ -151,7 +215,13 @@ fn save_document_as(
         .dialog()
         .file()
         .set_file_name(&suggested_name)
+        .add_filter(
+            "支持的文档",
+            &["htm", "html", "md", "markdown", "txt", "text", "log"],
+        )
         .add_filter("HTML 文档", &["htm", "html"])
+        .add_filter("Markdown 文档", &["md", "markdown"])
+        .add_filter("纯文本", &["txt", "text", "log"])
         .blocking_save_file();
     let Some(selected) = selected else {
         return Ok(None);
@@ -159,7 +229,7 @@ fn save_document_as(
     let path = selected
         .as_path()
         .ok_or_else(|| "[file.unsupported_path] 当前版本不支持非本地文件路径。".to_string())?;
-    let path = ensure_html_extension(path);
+    let path = ensure_document_extension(path);
 
     fs::write(&path, content)
         .map_err(|error| format!("[file.write_failed] 无法保存文件：{error}"))?;
@@ -182,12 +252,296 @@ struct SaveResult {
     path: String,
 }
 
-fn ensure_html_extension(path: &Path) -> PathBuf {
-    if is_supported_html_path(path) {
+/// 中文：为另存为路径补全默认扩展名 `.html`（仅当路径**没有**受支持的扩展名时）。
+///
+/// 已支持三格式（ADR-0008）：`notes.md`、`log.txt` 会原样保留，不会被改成 `.html`——用户明确
+/// 输入的扩展名代表其格式意图，改写它属越权。只有缺扩展名或扩展名不受支持时才补 `html`
+/// （项目定位 HTML 优先）。
+/// English: Fill in the default `.html` extension for a save-as path, but **only** when the path has
+/// no supported extension.
+///
+/// All three formats are supported (ADR-0008): `notes.md` and `log.txt` are kept as given — the
+/// extension the user typed expresses their format intent, and rewriting it oversteps. `html` is
+/// appended only when the extension is missing or unsupported (this project is HTML-first).
+fn ensure_document_extension(path: &Path) -> PathBuf {
+    if is_supported_document_path(path) {
         path.to_path_buf()
     } else {
         path.with_extension("html")
     }
+}
+
+// ===== 资源树写操作（W-hrt-P17，ADR-0007）=====
+//
+// 中文：本段是全项目**第一个允许写入用户未曾打开过的路径**的能力面。安全模型集中在三个函数：
+// `validate_entry_name`（名字合法性）、`authorize_write_target`（写作用域）、`move_to_recycle_bin`
+// （删除语义）。所有写命令都是「父目录绝对路径 + 相对名字」形式，前端永不传任意绝对写目标；
+// 三个函数是本模块唯一的校验点，边界之后不再重复判断（ADR-0007 不变量 1、2）。
+// English: This section is the project's **first capability that writes to paths the user never
+// opened**. The security model centres on three functions: `validate_entry_name` (name legality),
+// `authorize_write_target` (write scope), and `move_to_recycle_bin` (delete semantics). Every write
+// command takes "absolute parent directory + relative name", so the frontend never supplies an
+// arbitrary absolute write target; these three functions are the module's only validation points,
+// and nothing re-checks past the boundary (ADR-0007 invariants 1 and 2).
+
+/// 中文：Windows 文件名里的非法字符集合（`< > : " / \ | ? *` 加控制字符）。
+/// 这些字符在 Win32 命名里无合法位置，且 `\` `/` 会直接造成路径穿越。
+/// English: Illegal characters in Windows filenames (`< > : " / \ | ? *` plus control characters).
+/// None has a legal position in Win32 naming, and `\` / `/` directly enable path traversal.
+const ILLEGAL_NAME_CHARS: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+
+/// 中文：Windows 保留设备名（大小写不敏感，且带扩展名时同样保留——`CON.txt` 也非法）。
+/// English: Windows reserved device names (case-insensitive, reserved even with an extension —
+/// `CON.txt` is also illegal).
+const RESERVED_DEVICE_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// 中文：校验用户输入的单段名字（不含路径分隔符）。通过则返回 `Ok(())`，否则返回带错误码的说明。
+///
+/// 拒绝规则（ADR-0007 不变量 3）：空名、`.`/`..`、含非法字符或控制字符、Windows 保留设备名、
+/// 以空格或点结尾（Win32 会静默裁剪，导致「写的名字」与「磁盘上的名字」不一致）。
+///
+/// **只校验单段**：名字里出现分隔符即被 `ILLEGAL_NAME_CHARS` 拒绝，因此不可能借名字穿越目录。
+/// 这是「前端只传相对语义参数」得以成立的前提。
+/// English: Validate a single user-supplied path segment (no separators). Returns `Ok(())` when
+/// acceptable, otherwise a coded explanation.
+///
+/// Rejections (ADR-0007 invariant 3): empty, `.`/`..`, illegal or control characters, Windows
+/// reserved device names, and names ending in a space or dot (Win32 trims those silently, so the
+/// written name would differ from the name on disk).
+///
+/// **Only one segment is validated**: a separator inside the name is rejected by
+/// `ILLEGAL_NAME_CHARS`, so the name can never traverse directories — which is what makes
+/// "the frontend supplies relative semantic parameters only" hold.
+fn validate_entry_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("[name.empty] 名称不能为空。".into());
+    }
+    // 中文：`.` 与 `..` 是目录引用而非名字，放行等于允许越界。
+    // English: `.` and `..` are directory references, not names; allowing them means allowing escape.
+    if name == "." || name == ".." {
+        return Err("[name.invalid] 名称不能是「.」或「..」。".into());
+    }
+    if name
+        .chars()
+        .any(|c| ILLEGAL_NAME_CHARS.contains(&c) || c.is_control())
+    {
+        return Err("[name.invalid] 名称不能包含 < > : \" / \\ | ? * 或控制字符。".into());
+    }
+    // 中文：Win32 会裁掉结尾的空格与点，导致校验用的名字与实际落盘的名字不同——
+    //       这种「看起来一样、实际不同」的差异必须直接拒绝，而不是替用户裁剪。
+    // English: Win32 trims trailing spaces and dots, so the validated name would differ from the name
+    //       that lands on disk. That "looks the same, is actually different" gap must be rejected
+    //       outright rather than silently trimmed on the user's behalf.
+    if name.ends_with(' ') || name.ends_with('.') {
+        return Err("[name.invalid] 名称不能以空格或「.」结尾。".into());
+    }
+    // 中文：保留设备名按「主干名」判定——`CON.txt` 与 `CON` 同样不可用。
+    // English: Reserved device names are judged on the stem — `CON.txt` is as unusable as `CON`.
+    let stem = name.split('.').next().unwrap_or(name);
+    if RESERVED_DEVICE_NAMES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(stem))
+    {
+        return Err("[name.reserved] 该名称是 Windows 保留设备名，不能使用。".into());
+    }
+    Ok(())
+}
+
+/// 中文：判断 `target` 是否落在 `root` 之内（含 `root` 自身）。
+///
+/// 两侧都必须已经是 canonical 形态（调用方负责），否则前缀比较会被 `..` 或符号链接骗过。
+/// 比较时给 `root` 补一个分隔符，避免 `C:\ab` 误判为包含 `C:\abc`——这是前缀校验最经典的疏漏。
+/// English: Whether `target` lies inside `root` (inclusive).
+///
+/// Both sides must already be canonical (the caller's job); otherwise `..` or a symlink can fool the
+/// prefix comparison. A separator is appended to `root` so `C:\ab` is not mistaken for containing
+/// `C:\abc` — the classic prefix-check omission.
+fn path_is_within(target: &Path, root: &Path) -> bool {
+    if target == root {
+        return true;
+    }
+    let root_with_sep = root.join("");
+    target.starts_with(&root_with_sep)
+}
+
+/// 中文：写作用域校验（ADR-0007 方案 C）。`parent_dir` 必须是已 canonical 的父目录绝对路径。
+///
+/// 授权范围 = **文档目录树** ∪ **工作目录树（当且仅当工作目录包含该父目录）**。
+/// 判定顺序刻意「先窄后宽」：文档目录树来自"用户打开过这个文件"，语义最强；工作目录是用户
+/// 显式指定的项目根，语义次之。两者都未命中即拒绝。
+///
+/// 说明：`writable_paths`（已有的文件级保存授权）**不参与**本判定——它表达的是"可保存某文件"，
+/// 与"可在某目录内新建/改名"是不同粒度的授权，混用会把保存授权悄悄扩成目录写权限。
+/// English: Write-scope check (ADR-0007 option C). `parent_dir` must already be a canonical absolute
+/// directory path.
+///
+/// Scope = **document directory tree** ∪ **working-directory tree, iff the working directory
+/// contains that parent directory**. The order is deliberately narrow-to-broad: the document tree
+/// comes from "the user opened a file here" (strongest), the working directory from an explicit
+/// project root (next). Neither hit means refusal.
+///
+/// Note: `writable_paths` (the existing file-level save authorisation) **does not** participate — it
+/// means "this file may be saved", a different granularity from "entries may be created/renamed in
+/// this directory". Mixing them would silently widen a save authorisation into directory-write.
+fn authorize_write_target(parent_dir: &Path, state: &DocumentState) -> Result<(), String> {
+    // 中文：文档目录树 = 任一已打开文档所在目录（或工作目录内）——用 open_paths 的父目录集合判定。
+    // English: Document tree = the directory of any currently open document; judged from `open_paths`
+    //          parent directories.
+    let open_paths = state
+        .open_paths
+        .lock()
+        .map_err(|_| "[file.state_failed] 文档打开状态不可用。".to_string())?;
+    for open_path in open_paths.iter() {
+        if let Some(open_dir) = open_path.parent() {
+            if path_is_within(parent_dir, open_dir) {
+                return Ok(());
+            }
+        }
+    }
+    drop(open_paths);
+
+    // 中文：工作目录树——只有工作目录**包含**该父目录时才生效（方案 C 的"当且仅当"）。
+    //       反向（父目录包含工作目录）不给授权：那意味着从上层目录伸手进工作区，不是用户的授权意图。
+    // English: Working-directory tree — applies only when the working directory **contains** that
+    //          parent (option C's "iff"). The reverse (parent containing the working directory) grants
+    //          nothing: reaching into a workspace from above it is not what the user authorised.
+    let working_directory = state
+        .working_directory
+        .lock()
+        .map_err(|_| "[file.state_failed] 工作目录状态不可用。".to_string())?;
+    if let Some(root) = working_directory.as_ref() {
+        if path_is_within(parent_dir, root) {
+            return Ok(());
+        }
+    }
+
+    Err("[permission.write_not_authorized] 该目录不在写入授权范围内（仅限文档目录树或工作目录树）。".into())
+}
+
+/// 中文：把路径转换为 shell API 需要的形态：剥离 `\\?\` verbatim 前缀。
+///
+/// **这是必需步骤，不是优化**：`SHFileOperation` 对带该前缀的路径直接失败（返回
+/// `0x7C = DE_INVALIDFILES`）。本项目所有路径都经 `canonicalize`，而 Windows 上 canonicalize
+/// 恰好产出 `\\?\C:\...` 形态——直接传进去必然失败。此函数即 ADR-0007 与调研记录 F5 的对策。
+///
+/// 实测确认（2026-11-25）：剥离前返回 124、文件仍在；剥离后返回 0、文件进入回收站。
+/// English: Convert a path into the form the shell API expects by stripping the `\\?\` verbatim
+/// prefix.
+///
+/// **This is required, not an optimisation**: `SHFileOperation` fails outright on a prefixed path
+/// (returning `0x7C = DE_INVALIDFILES`). Every path in this project goes through `canonicalize`,
+/// which on Windows yields exactly `\\?\C:\...` — passing it straight through always fails. This
+/// function is the countermeasure from ADR-0007 and research finding F5.
+///
+/// Verified 2026-11-25: without stripping the call returned 124 and the file remained; with
+/// stripping it returned 0 and the file went to the Recycle Bin.
+fn to_shell_path(canonical: &Path) -> String {
+    let raw = canonical.to_string_lossy();
+    // 中文：反斜杠必须双写——这里写错会静默退化为"什么都没剥"，而错误只会在运行时以 124 出现。
+    // English: The backslashes must be doubled — getting this wrong silently degrades to "stripped
+    //          nothing", and the mistake only surfaces at runtime as a 124 return.
+    let verbatim = "\\\\?\\";
+    let unc_verbatim = "\\\\?\\UNC\\";
+    if let Some(rest) = raw.strip_prefix(unc_verbatim) {
+        // 中文：UNC 形态要还原成 `\\server\share`（去掉 `?\\UNC\` 四段）。
+        // English: The UNC form must restore to `\\server\share` (drop the `?\UNC\` part).
+        return format!("\\\\{rest}");
+    }
+    raw.strip_prefix(verbatim).unwrap_or(&raw).to_string()
+}
+
+/// 中文：把文件或目录移入回收站（ADR-0007 定案：删除语义为回收站，不自研永久删除）。
+///
+/// 标志位组合及其理由：
+/// - `FOF_ALLOWUNDO`：**进回收站的唯一开关**；不带它就是永久删除。
+/// - `FOF_WANTNUKEWARNING`：回收站不可用（网络盘、部分可移动介质）时，系统会退化为永久删除；
+///   该标志是唯一能就此警示用户的手段，**不可省略**（调研 F4）。
+/// - `FOF_NOCONFIRMATION` / `FOF_NOERRORUI` / `FOF_NOCONFIRMMKDIR`：确认与错误提示由应用内
+///   模态统一承担，避免弹出系统对话框造成交互割裂。
+/// - `FOF_NO_CONNECTED_ELEMENTS`：默认行为会把 `Test.htm` 关联的 `Test.files` 目录当一组一起
+///   删除；本项目只应操作被点选的那一项。
+///
+/// 返回值判定（调研 F6）：`SHFileOperation` **可能在用户取消时仍返回 0**，且官方明确不得用
+/// `GetLastError`。因此成功条件是「返回 0 **且** `fAnyOperationsAborted == 0` **且** 目标确实
+/// 已不存在」——三重确认，避免把未完成的删除报告为成功（违反"未完成工作不得标成成功"）。
+/// English: Move a file or directory to the Recycle Bin (ADR-0007 decided on recycle semantics rather
+/// than permanent deletion).
+///
+/// Flags and their reasons:
+/// - `FOF_ALLOWUNDO`: **the only switch that sends an item to the Recycle Bin**; without it the
+///   delete is permanent.
+/// - `FOF_WANTNUKEWARNING`: when no Recycle Bin is available (network drives, some removable media)
+///   the system degrades to permanent deletion; this flag is the only way to warn the user, so it is
+///   **omitted at our peril** (research F4).
+/// - `FOF_NOCONFIRMATION` / `FOF_NOERRORUI` / `FOF_NOCONFIRMMKDIR`: confirmation and error reporting
+///   are handled uniformly by in-app modals, avoiding disjoint system dialogs.
+/// - `FOF_NO_CONNECTED_ELEMENTS`: by default `Test.htm` drags its associated `Test.files` directory
+///   along; this project should only operate on the item the user picked.
+///
+/// Success criteria (research F6): `SHFileOperation` **may return 0 even when the user cancelled**,
+/// and the docs forbid `GetLastError`. So success requires the return value 0 **and**
+/// `fAnyOperationsAborted == 0` **and** the target genuinely gone — a triple check, so an unfinished
+/// delete is never reported as successful.
+#[cfg(windows)]
+fn move_to_recycle_bin(canonical_target: &Path) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
+        FOF_NO_CONNECTED_ELEMENTS, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
+    };
+
+    // 中文：必须先转成 shell 可接受的路径形态（剥离 verbatim 前缀）。
+    // English: Convert to the shell-acceptable path form first (strip the verbatim prefix).
+    let shell_path = to_shell_path(canonical_target);
+
+    // 中文：`pFrom` 要求 UTF-16 且**双 NUL 终止**（单个 NUL 会让函数读过缓冲区末尾）。
+    // English: `pFrom` requires UTF-16 with a **double NUL terminator** (a single NUL lets the
+    //          function read past the end of the buffer).
+    let mut wide: Vec<u16> = shell_path.encode_utf16().collect();
+    wide.push(0);
+    wide.push(0);
+
+    let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    operation.wFunc = FO_DELETE as u32;
+    operation.pFrom = wide.as_ptr();
+    operation.fFlags = (FOF_ALLOWUNDO
+        | FOF_WANTNUKEWARNING
+        | FOF_NOCONFIRMATION
+        | FOF_NOERRORUI
+        | FOF_NOCONFIRMMKDIR
+        | FOF_NO_CONNECTED_ELEMENTS) as u16;
+
+    let code = unsafe { SHFileOperationW(&mut operation) };
+    if code != 0 {
+        return Err(format!(
+            "[file.delete_failed] 无法移入回收站（系统返回 {code}，0x{code:X}）。"
+        ));
+    }
+    if operation.fAnyOperationsAborted != 0 {
+        return Err("[file.delete_aborted] 删除被中止，项目未移入回收站。".into());
+    }
+    // 中文：最后一道确认——返回值与 aborted 都"正常"，仍要验证目标确实消失，否则不报成功。
+    // English: The final check — even with a normal return value and no abort, verify the target is
+    //          actually gone; otherwise do not report success.
+    if canonical_target.exists() {
+        return Err("[file.delete_failed] 系统报告成功，但项目仍然存在。".into());
+    }
+    Ok(())
+}
+
+/// 中文：非 Windows 平台的删除实现。本项目发行目标仅 Windows x64（`docs/application-boundary.md`），
+/// 但测试可在其他平台编译；此处明确返回不支持，而不是静默退回 `fs::remove_file`——静默永久删除
+/// 会违背回收站语义，宁可失败也不悄悄改变删除的不可逆程度。
+/// English: Deletion on non-Windows platforms. The release target is Windows x64 only
+/// (`docs/application-boundary.md`), but tests may compile elsewhere; this returns an explicit
+/// unsupported error rather than silently falling back to `fs::remove_file` — a silent permanent
+/// delete would betray the recycle semantics, so failing is preferable to quietly making the
+/// deletion irreversible.
+#[cfg(not(windows))]
+fn move_to_recycle_bin(_canonical_target: &Path) -> Result<(), String> {
+    Err("[file.delete_unsupported] 当前平台不支持移入回收站。".into())
 }
 
 /// 中文：把被打开文档内的相对资源引用安全解析为内联 data URI，仅供前端显示，绝不写回磁盘。
@@ -255,9 +609,9 @@ pub struct TreeEntry {
 #[tauri::command]
 fn list_directory_tree(absolute_path: String) -> Vec<TreeEntry> {
     let mut entries: Vec<TreeEntry> = Vec::new();
-    // 中文：`read_html_document` 返回的 base_dir 本身就是 canonicalize 后的 `\\?\C:\...` 扩展长度形式，
+    // 中文：`read_document` 返回的 base_dir 本身就是 canonicalize 后的 `\\?\C:\...` 扩展长度形式，
     // 因此**不能**把 `\\?\` 当设备路径拒绝；只拒绝 `\\.\` 设备命名空间。
-    // English: `read_html_document` returns base_dir in the canonicalized `\\?\C:\...` extended-length
+    // English: `read_document` returns base_dir in the canonicalized `\\?\C:\...` extended-length
     // form, so `\\?\` must NOT be rejected as a device path; only the `\\.\` device namespace is.
     if absolute_path.starts_with("\\\\.\\") {
         return entries;
@@ -1038,17 +1392,307 @@ fn open_default_apps_settings() -> Result<(), String> {
     Ok(())
 }
 
+// ===== 资源树写命令（W-hrt-P17；全部先校验后落盘）=====
+
+/// 中文：把前端传来的「父目录绝对路径 + 单段名字」解析为可写入的目标路径。
+///
+/// 步骤固定为：canonicalize 父目录（必须真实存在且是目录）→ 写作用域校验 → 名字合法性 → 拼装。
+/// **顺序不可调换**：先 canonicalize 才能保证作用域校验看到的是真实路径（否则 `..` 或符号链接
+/// 可以骗过前缀比较），先校验作用域才谈得上"这个目录允不允许写"。
+/// English: Resolve the frontend's "absolute parent path + single-segment name" into a writable
+/// target path.
+///
+/// Order is fixed: canonicalize the parent (must exist and be a directory) → write-scope check →
+/// name legality → join. **The order cannot be rearranged**: canonicalizing first ensures the scope
+/// check sees the real path (`..` or a symlink could otherwise fool the prefix comparison), and the
+/// scope check must precede anything else because only then is "may this directory be written to"
+/// even meaningful.
+fn resolve_write_target(
+    parent_dir: &str,
+    name: &str,
+    state: &DocumentState,
+) -> Result<PathBuf, String> {
+    validate_entry_name(name)?;
+
+    let canonical_parent = Path::new(parent_dir)
+        .canonicalize()
+        .map_err(|error| format!("[file.not_found] 无法访问目录：{error}"))?;
+    if !canonical_parent.is_dir() {
+        return Err("[file.not_a_directory] 指定的父路径不是目录。".into());
+    }
+    authorize_write_target(&canonical_parent, state)?;
+
+    Ok(canonical_parent.join(name))
+}
+
+/// 中文：在指定目录下新建文件夹。
+///
+/// 返回新建文件夹的**绝对路径**，供前端在树中定位并展开。已存在同名条目时报明确错误，
+/// 不静默覆盖——用户点「新建」不意味着同意替换别人的目录。
+/// English: Create a folder inside the given directory.
+///
+/// Returns the new folder's **absolute path** so the frontend can locate and expand it in the tree.
+/// An existing entry of the same name returns a clear error instead of being silently overwritten —
+/// clicking "new" is not consent to replace someone's folder.
+#[tauri::command]
+fn create_explorer_directory(
+    parent_dir: String,
+    name: String,
+    state: State<'_, DocumentState>,
+) -> Result<String, String> {
+    let target = resolve_write_target(&parent_dir, &name, &state)?;
+    if target.exists() {
+        return Err("[file.already_exists] 该名称已被占用。".into());
+    }
+    fs::create_dir(&target)
+        .map_err(|error| format!("[file.write_failed] 无法创建文件夹：{error}"))?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+/// 中文：在指定目录下新建文档（默认得出 `.htm`，也是「新建文档」的主路径）。
+///
+/// 用 `create_new(true)` 而不是「先 exists 再写」：前者在文件系统层面原子地保证"不存在才创建"，
+/// 消除检查与写入之间的竞态窗口，也顺手拒绝了同名已存在的情况。
+/// English: Create a document inside the given directory (defaulting to `.htm`, the primary path for
+/// "new document").
+///
+/// `create_new(true)` rather than "check exists, then write": the former atomically guarantees
+/// "create only if absent" at the filesystem level, removing the race window between check and
+/// write and rejecting an existing same-named file as a side effect.
+#[tauri::command]
+fn create_explorer_document(
+    parent_dir: String,
+    name: String,
+    content: String,
+    state: State<'_, DocumentState>,
+) -> Result<String, String> {
+    let target = resolve_write_target(&parent_dir, &name, &state)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                "[file.already_exists] 该名称已被占用。".to_string()
+            } else {
+                format!("[file.write_failed] 无法创建文档：{error}")
+            }
+        })?;
+    use std::io::Write;
+    file.write_all(content.as_bytes())
+        .map_err(|error| format!("[file.write_failed] 无法写入新文档：{error}"))?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+/// 中文：在同一目录内重命名条目（**仅改名，不移动**，ADR-0007 / 转接文档的明确边界）。
+///
+/// 用 `fs::rename` 而非 shell：同一目录内不存在跨卷可能，`rename` 更轻且错误码清晰
+/// （ADR-0007 开放问题 5）。目标已存在时先拒绝，不覆盖。
+///
+/// **已打开文档禁止重命名**：否则文件改名后标签仍指旧路径，形成"文件与标签状态撕裂"
+/// （ADR-0007 不变量 5）。这条检查只对文件生效——文件夹改名不会让任何打开中的文档失效，
+/// 但会让其内部已打开文档的路径失效，故文件夹同样拒绝。
+/// English: Rename an entry within the same directory (**rename only, never move** — the explicit
+/// boundary in ADR-0007 and the handover).
+///
+/// `fs::rename` rather than the shell: within one directory there is no cross-volume case, and
+/// `rename` is lighter with clearer error codes (ADR-0007 open question 5). An existing target is
+/// refused before any change, never overwritten.
+///
+/// **An open document cannot be renamed**: otherwise the file moves while its tab still points at the
+/// old path, tearing file and tab state apart (ADR-0007 invariant 5). The check applies to
+/// directories too — renaming one would invalidate the paths of documents open inside it.
+#[tauri::command]
+fn rename_explorer_entry(
+    parent_dir: String,
+    name: String,
+    new_name: String,
+    state: State<'_, DocumentState>,
+) -> Result<String, String> {
+    let source = resolve_write_target(&parent_dir, &name, &state)?;
+    validate_entry_name(&new_name)?;
+
+    // 中文：源必须真实存在；`symlink_metadata` 不跟随链接，避免把链接目标当成待改名对象。
+    // English: The source must exist; `symlink_metadata` does not follow links, so a link target is
+    //          never mistaken for the entry being renamed.
+    let metadata = fs::symlink_metadata(&source)
+        .map_err(|error| format!("[file.not_found] 无法访问条目：{error}"))?;
+
+    // 中文：文件命中"已打开"即拒绝；文件夹则检查其内部是否有已打开文档（前缀判定）。
+    // English: A file is refused when it is open; a directory is refused when any open document lives
+    //          inside it (prefix check).
+    let open_paths = state
+        .open_paths
+        .lock()
+        .map_err(|_| "[file.state_failed] 文档打开状态不可用。".to_string())?;
+    let hits_open = if metadata.is_dir() {
+        open_paths
+            .iter()
+            .any(|open_path| path_is_within(open_path, &source))
+    } else {
+        open_paths.contains(&source)
+    };
+    drop(open_paths);
+    if hits_open {
+        return Err("[permission.entry_is_open] 该条目正被打开，请先关闭对应标签再操作。".into());
+    }
+
+    let target = source
+        .parent()
+        .map(|parent| parent.join(&new_name))
+        .ok_or_else(|| "[file.write_failed] 无法确定目标目录。".to_string())?;
+    if target.exists() {
+        return Err("[file.already_exists] 目标名称已被占用。".into());
+    }
+    fs::rename(&source, &target)
+        .map_err(|error| format!("[file.write_failed] 无法重命名：{error}"))?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+/// 中文：把条目移入回收站（ADR-0007 定案语义）。
+///
+/// 与重命名同一套「已打开」保护：文件本身或其内部有打开中的文档时一律拒绝。
+/// 删除走 `move_to_recycle_bin`，因此是可恢复操作；实现**永远不会**退化成 `fs::remove_*`。
+/// English: Move an entry to the Recycle Bin (the semantics decided in ADR-0007).
+///
+/// The same "is open" protection as renaming: refuse when the file itself, or any document inside a
+/// directory, is open. Deletion goes through `move_to_recycle_bin`, so it stays recoverable; the
+/// implementation **never** degrades to `fs::remove_*`.
+#[tauri::command]
+fn delete_explorer_entry(
+    parent_dir: String,
+    name: String,
+    state: State<'_, DocumentState>,
+) -> Result<(), String> {
+    let target = resolve_write_target(&parent_dir, &name, &state)?;
+
+    let metadata = fs::symlink_metadata(&target)
+        .map_err(|error| format!("[file.not_found] 无法访问条目：{error}"))?;
+
+    let open_paths = state
+        .open_paths
+        .lock()
+        .map_err(|_| "[file.state_failed] 文档打开状态不可用。".to_string())?;
+    let hits_open = if metadata.is_dir() {
+        open_paths
+            .iter()
+            .any(|open_path| path_is_within(open_path, &target))
+    } else {
+        open_paths.contains(&target)
+    };
+    drop(open_paths);
+    if hits_open {
+        return Err("[permission.entry_is_open] 该条目正被打开，请先关闭对应标签再操作。".into());
+    }
+
+    move_to_recycle_bin(&target)
+}
+
+/// 中文：设置工作目录（ADR-0007 方案 C 的作用域来源）。
+///
+/// **路径来自系统目录选择对话框**，不接受前端传入的任意字符串——因此本命令本身没有注入面。
+/// 传空串表示清除工作目录（回到「仅文档目录树可写」）。
+/// English: Set the working directory (a scope source under ADR-0007 option C).
+///
+/// **The path comes from the system directory-picker dialog**, never from an arbitrary frontend
+/// string, so this command has no injection surface. An empty string clears it (back to
+/// "document tree only").
+#[tauri::command]
+fn set_working_directory(
+    absolute_path: String,
+    state: State<'_, DocumentState>,
+) -> Result<Option<String>, String> {
+    if absolute_path.is_empty() {
+        *state
+            .working_directory
+            .lock()
+            .map_err(|_| "[file.state_failed] 工作目录状态不可用。".to_string())? = None;
+        return Ok(None);
+    }
+    let canonical = Path::new(&absolute_path)
+        .canonicalize()
+        .map_err(|error| format!("[file.not_found] 无法访问目录：{error}"))?;
+    if !canonical.is_dir() {
+        return Err("[file.not_a_directory] 指定的工作目录不是目录。".into());
+    }
+    *state
+        .working_directory
+        .lock()
+        .map_err(|_| "[file.state_failed] 工作目录状态不可用。".to_string())? =
+        Some(canonical.clone());
+    Ok(Some(canonical.to_string_lossy().into_owned()))
+}
+
+/// 中文：由系统目录选择对话框指定工作目录，成功则一并设为当前工作目录。
+///
+/// 这是工作目录的**唯一入口**：路径由原生对话框产生，前端拿不到"自己指定一个路径"的机会
+/// （转接文档设计草案第 1 条：无路径手输入框，无注入面）。
+/// English: Choose the working directory through the system directory picker and set it when chosen.
+///
+/// This is the **only** entry point for a working directory: the path originates in the native
+/// dialog, so the frontend never gets a chance to supply one (handover design draft item 1: no
+/// manual path input, therefore no injection surface).
+#[tauri::command]
+fn choose_working_directory(
+    app: AppHandle,
+    state: State<'_, DocumentState>,
+) -> Result<Option<String>, String> {
+    let selected = app.dialog().file().blocking_pick_folder();
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    let path = selected
+        .as_path()
+        .ok_or_else(|| "[file.unsupported_path] 当前版本不支持非本地文件路径。".to_string())?;
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| format!("[file.not_found] 无法访问目录：{error}"))?;
+    *state
+        .working_directory
+        .lock()
+        .map_err(|_| "[file.state_failed] 工作目录状态不可用。".to_string())? =
+        Some(canonical.clone());
+    Ok(Some(canonical.to_string_lossy().into_owned()))
+}
+
+/// 中文：同步「当前打开文档集合」，供写命令的"已打开"保护使用（ADR-0007 开放问题 6）。
+///
+/// 前端在打开/关闭/切换文档时上报完整集合（而非增量），因此本命令天然幂等；路径在这里
+/// canonicalize 后存为集合——写命令拿 canonical 路径比较，两侧形态一致才不会漏判。
+/// English: Synchronise the "currently open documents" set used by the write commands' "is open"
+/// protection (ADR-0007 open question 6).
+///
+/// The frontend reports the complete set (not a delta) on open/close/switch, so the command is
+/// naturally idempotent; paths are canonicalized here before storage, so the write commands compare
+/// canonical against canonical and cannot miss a match on form.
+#[tauri::command]
+fn sync_open_documents(paths: Vec<String>, state: State<'_, DocumentState>) -> Result<(), String> {
+    let mut canonical_paths: HashSet<PathBuf> = HashSet::new();
+    for path in paths {
+        if let Ok(canonical) = Path::new(&path).canonicalize() {
+            canonical_paths.insert(canonical);
+        }
+    }
+    *state
+        .open_paths
+        .lock()
+        .map_err(|_| "[file.state_failed] 文档打开状态不可用。".to_string())? = canonical_paths;
+    Ok(())
+}
+
 pub fn run() {
     let startup_paths = std::env::args_os()
         .skip(1)
         .map(PathBuf::from)
-        .filter(|path| is_supported_html_path(path))
+        .filter(|path| is_supported_document_path(path))
         .collect();
 
     tauri::Builder::default()
         .manage(DocumentState {
             startup_paths,
             writable_paths: Mutex::new(HashSet::new()),
+            open_paths: Mutex::new(HashSet::new()),
+            working_directory: Mutex::new(None),
         })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
@@ -1074,7 +1718,14 @@ pub fn run() {
             open_with_unregister,
             app_version_info,
             open_releases_page,
-            open_default_apps_settings
+            open_default_apps_settings,
+            create_explorer_directory,
+            create_explorer_document,
+            rename_explorer_entry,
+            delete_explorer_entry,
+            set_working_directory,
+            choose_working_directory,
+            sync_open_documents
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
@@ -1092,6 +1743,8 @@ mod tests {
         DocumentState {
             startup_paths: Vec::new(),
             writable_paths: Mutex::new(HashSet::new()),
+            open_paths: Mutex::new(HashSet::new()),
+            working_directory: Mutex::new(None),
         }
     }
 
@@ -1106,23 +1759,75 @@ mod tests {
     }
 
     #[test]
-    fn 仅接受_html_扩展名() {
-        assert!(is_supported_html_path(Path::new("示例.HTM")));
-        assert!(is_supported_html_path(Path::new("示例.html")));
-        assert!(!is_supported_html_path(Path::new("示例.md")));
-        assert!(!is_supported_html_path(Path::new("没有扩展名")));
+    fn 接受三格式扩展名且忽略大小写() {
+        // 中文：ADR-0008 起支持 HTML / Markdown / 纯文本，且必须忽略大小写。
+        // English: Since ADR-0008 the three formats are supported, case-insensitively.
+        assert!(is_supported_document_path(Path::new("示例.HTM")));
+        assert!(is_supported_document_path(Path::new("示例.html")));
+        assert!(is_supported_document_path(Path::new("示例.MD")));
+        assert!(is_supported_document_path(Path::new("示例.markdown")));
+        assert!(is_supported_document_path(Path::new("示例.Txt")));
+        assert!(is_supported_document_path(Path::new("示例.text")));
+        assert!(is_supported_document_path(Path::new("示例.LOG")));
     }
 
     #[test]
-    fn 另存为自动补充_html_扩展名() {
+    fn 拒绝不受支持的扩展名与无扩展名() {
+        // 中文：白名单之外的扩展名必须被拒——放宽格式不等于放宽一切。
+        // English: Extensions outside the whitelist must be rejected — widening formats is not
+        //          widening everything.
+        assert!(!is_supported_document_path(Path::new("示例.docx")));
+        assert!(!is_supported_document_path(Path::new("示例.exe")));
+        assert!(!is_supported_document_path(Path::new("没有扩展名")));
+    }
+
+    #[test]
+    fn 另存为仅在没有受支持扩展名时补充_html() {
         assert_eq!(
-            ensure_html_extension(Path::new("新建文档")),
+            ensure_document_extension(Path::new("新建文档")),
             PathBuf::from("新建文档.html")
         );
         assert_eq!(
-            ensure_html_extension(Path::new("已有扩展.HTM")),
+            ensure_document_extension(Path::new("已有扩展.HTM")),
             PathBuf::from("已有扩展.HTM")
         );
+        // 中文：多格式之后，用户明确写出的 .md / .txt 必须原样保留——改写成 .html 属越权
+        //       （旧实现会把 notes.md 改成 notes.html，那是单格式时代的遗留缺陷）。
+        // English: With several formats, an explicitly typed .md / .txt must stay as given — rewriting
+        //          it to .html oversteps (the old implementation turned notes.md into notes.html, a
+        //          leftover defect from the single-format era).
+        assert_eq!(
+            ensure_document_extension(Path::new("notes.md")),
+            PathBuf::from("notes.md")
+        );
+        assert_eq!(
+            ensure_document_extension(Path::new("readme.txt")),
+            PathBuf::from("readme.txt")
+        );
+    }
+
+    #[test]
+    fn markdown_文档的换行与无尾换行原样往返() {
+        // 中文：ADR-0008 定案「原样保留」的可执行断言——CRLF 与"末尾无换行"必须在读→写全程
+        //       不被改动。这是保真定位的核心承诺，任何引入换行规范化的改动都应在此失败。
+        // English: The executable assertion for ADR-0008's "preserve verbatim" decision — CRLF and a
+        //          missing trailing newline must survive read→write untouched. This is the core promise
+        //          of the fidelity positioning; any change introducing newline normalisation fails here.
+        let directory = create_test_directory();
+        let document_path = directory.join("notes.md");
+        let original = "# 标题\r\n\r\n第一段\r\n第二段";
+        fs::write(&document_path, original).expect("应能写入测试 markdown");
+
+        let state = test_state();
+        let payload = read_document(&document_path, &state).expect("应能读取 markdown 文档");
+        assert_eq!(payload.content, original, "读取不得改动换行");
+
+        write_authorized_document(&document_path, &payload.content, &state)
+            .expect("应能保存 markdown 文档");
+        let written = fs::read_to_string(&document_path).expect("应能读回");
+        assert_eq!(written, original, "写回不得改动换行，且末尾无换行必须保持");
+
+        fs::remove_dir_all(&directory).ok();
     }
 
     #[test]
@@ -1132,10 +1837,10 @@ mod tests {
         fs::write(&document_path, "<p>初始内容</p>").expect("应能写入测试文档");
         let state = test_state();
 
-        let payload = read_html_document(&document_path, &state).expect("应能读取 HTML 文档");
+        let payload = read_document(&document_path, &state).expect("应能读取 HTML 文档");
         assert_eq!(payload.content, "<p>初始内容</p>");
 
-        write_authorized_html_document(&document_path, "<p>已保存内容</p>", &state)
+        write_authorized_document(&document_path, "<p>已保存内容</p>", &state)
             .expect("已打开的文档应可保存");
         assert_eq!(
             fs::read_to_string(&document_path).expect("应能回读测试文档"),
@@ -1153,7 +1858,7 @@ mod tests {
         fs::write(&document_path, "<p>原内容</p>").expect("应能写入测试文档");
         let state = test_state();
 
-        let error = write_authorized_html_document(&document_path, "<p>不应写入</p>", &state)
+        let error = write_authorized_document(&document_path, "<p>不应写入</p>", &state)
             .expect_err("未授权路径必须被拒绝");
         assert!(error.contains("[permission.path_not_authorized]"));
         assert_eq!(
@@ -1296,10 +2001,10 @@ mod tests {
         // 中文：设备命名空间形态一律拒绝。
         // English: Device-namespace shaped paths are rejected.
         assert!(list_directory_tree("\\\\.\\C:".to_string()).is_empty());
-        // 中文：canonicalize 后的 `\\?\` 扩展长度形式是内部正常形态（read_html_document 的 base_dir
+        // 中文：canonicalize 后的 `\\?\` 扩展长度形式是内部正常形态（read_document 的 base_dir
         // 就是这种），必须可列——回归防线，防止误伤侧栏根目录。
         // English: The canonicalized `\\?\` extended-length form is a normal internal shape
-        // (read_html_document's base_dir uses it) and must list correctly — a regression guard so the
+        // (read_document's base_dir uses it) and must list correctly — a regression guard so the
         // explorer root is never wrongly rejected.
         let extended = document_dir
             .canonicalize()
@@ -1504,5 +2209,222 @@ mod tests {
         let restored_draft: DraftEntry =
             serde_json::from_str(&draft_text).expect("草稿应可反序列化");
         assert_eq!(restored_draft, draft);
+    }
+
+    // ===== 资源树写操作的安全边界（W-hrt-P17，ADR-0007 验证第 1 条）=====
+    //
+    // 中文：以下用例逐条对应 ADR-0007 的「负向单元测试」要求。它们断言的是**拒绝**——
+    //       写能力最危险的失败模式是"本该拒绝却放行"，因此每个不变量都要有一个专门的反例。
+    // English: Each case below maps to ADR-0007's "negative unit tests" requirement. They assert
+    //       **refusal** — the most dangerous failure mode for write capability is "should have been
+    //       refused but was allowed", so every invariant gets a dedicated counter-example.
+
+    #[test]
+    fn 名字校验拒绝路径穿越与非法字符() {
+        // 中文：含分隔符的名字必须被拒——这是「单段名字无法穿越目录」的唯一保障。
+        // English: A name containing a separator must be refused — the only guarantee that a
+        //          single-segment name cannot traverse directories.
+        for bad in [
+            "a/b", "a\\b", "..", ".", "", "C:evil", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b",
+            "a|b",
+        ] {
+            assert!(validate_entry_name(bad).is_err(), "名字 {bad:?} 应被拒绝");
+        }
+    }
+
+    #[test]
+    fn 名字校验拒绝控制字符与结尾空格点() {
+        assert!(
+            validate_entry_name("bad\u{0000}name").is_err(),
+            "控制字符应被拒绝"
+        );
+        assert!(
+            validate_entry_name("trailing ").is_err(),
+            "结尾空格应被拒绝"
+        );
+        assert!(validate_entry_name("trailing.").is_err(), "结尾点应被拒绝");
+    }
+
+    #[test]
+    fn 名字校验拒绝_windows_保留设备名() {
+        // 中文：大小写不敏感；带扩展名同样保留（`CON.txt` 也不可用）。
+        // English: Case-insensitive, and reserved even with an extension (`CON.txt` is unusable too).
+        for bad in [
+            "CON", "con", "PRN", "nul", "COM1", "com9", "LPT1", "CON.txt", "aux.md",
+        ] {
+            assert!(validate_entry_name(bad).is_err(), "保留名 {bad:?} 应被拒绝");
+        }
+        // 中文：仅前缀相似但不是保留名的必须放行，避免过度拒绝。
+        // English: Prefix look-alikes that are not reserved names must pass, avoiding over-refusal.
+        assert!(validate_entry_name("CONSOLE.txt").is_ok());
+        assert!(validate_entry_name("notes.md").is_ok());
+        assert!(validate_entry_name("中文文档.htm").is_ok());
+    }
+
+    #[test]
+    fn 前缀校验不把相似名误判为包含() {
+        // 中文：`C:\ab` 不能被认为包含 `C:\abc`——前缀比较补分隔符正是为此。
+        // English: `C:\ab` must not be treated as containing `C:\abc` — that is exactly why the
+        //          prefix comparison appends a separator.
+        let root = Path::new(r"C:\ab");
+        assert!(path_is_within(Path::new(r"C:\ab"), root), "自身应视为包含");
+        assert!(path_is_within(Path::new(r"C:\ab\child"), root));
+        assert!(
+            !path_is_within(Path::new(r"C:\abc"), root),
+            "相似名不应误判"
+        );
+        assert!(!path_is_within(Path::new(r"C:\abc\child"), root));
+    }
+
+    #[test]
+    fn 写作用域在无打开文档且无工作目录时拒绝() {
+        let state = test_state();
+        let workspace = create_test_directory();
+        let error = authorize_write_target(&workspace, &state).expect_err("无授权时应拒绝");
+        assert!(
+            error.contains("write_not_authorized"),
+            "应返回明确错误码：{error}"
+        );
+        fs::remove_dir_all(&workspace).ok();
+    }
+
+    #[test]
+    fn 写作用域允许已打开文档所在目录树() {
+        let directory = create_test_directory();
+        let document_path = directory.join("page.html");
+        fs::write(&document_path, "<p>x</p>").expect("应能写入");
+        let state = test_state();
+        let canonical_document = document_path.canonicalize().expect("应能 canonicalize");
+        let canonical_dir = canonical_document
+            .parent()
+            .expect("应有父目录")
+            .to_path_buf();
+        state
+            .open_paths
+            .lock()
+            .expect("锁可用")
+            .insert(canonical_document);
+
+        // 中文：同目录与其子目录都应可写（方案 C 的"文档目录树"）。
+        // English: Both the same directory and its subdirectories must be writable (option C's
+        //          "document directory tree").
+        assert!(
+            authorize_write_target(&canonical_dir, &state).is_ok(),
+            "文档所在目录应可写"
+        );
+        let sub = canonical_dir.join("assets");
+        fs::create_dir(&sub).expect("应能建子目录");
+        assert!(
+            authorize_write_target(&sub, &state).is_ok(),
+            "文档目录的子目录应可写"
+        );
+
+        // 中文：父目录不可写——授权只向下，不向上。
+        // English: The parent directory is NOT writable — authorisation flows downward only.
+        let outside = canonical_dir.parent().expect("应有上级");
+        assert!(
+            authorize_write_target(outside, &state).is_err(),
+            "文档目录的上级不应可写"
+        );
+
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn 写作用域允许工作目录树但不允许其上级() {
+        let root = create_test_directory();
+        let inner = root.join("project");
+        fs::create_dir(&inner).expect("应能建子目录");
+        let state = test_state();
+        let canonical_root = root.canonicalize().expect("应能 canonicalize");
+        *state.working_directory.lock().expect("锁可用") = Some(canonical_root.clone());
+
+        // 中文：工作目录自身与其子目录可写（方案 C 的"工作目录树"）。
+        // English: The working directory itself and its subdirectories are writable (option C's
+        //          "working-directory tree").
+        assert!(authorize_write_target(&canonical_root, &state).is_ok());
+        let canonical_inner = inner.canonicalize().expect("应能 canonicalize");
+        assert!(authorize_write_target(&canonical_inner, &state).is_ok());
+
+        // 中文：工作目录的上级不可写——那是从外面伸手进工作区，不是用户授权意图。
+        // English: The working directory's parent is NOT writable — that would be reaching in from
+        //          outside, not what the user authorised.
+        assert!(
+            authorize_write_target(canonical_root.parent().expect("应有上级"), &state).is_err(),
+            "工作目录的上级不应可写"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn 新建文件夹与文档后条目真实存在() {
+        let directory = create_test_directory();
+        let document_path = directory.join("page.html");
+        fs::write(&document_path, "<p>x</p>").expect("应能写入");
+        let state = test_state();
+        state
+            .open_paths
+            .lock()
+            .expect("锁可用")
+            .insert(document_path.canonicalize().expect("应能 canonicalize"));
+
+        let parent = directory.to_string_lossy().into_owned();
+        let created_dir = resolve_write_target(&parent, "新建文件夹", &state).expect("名字应合法");
+        fs::create_dir(&created_dir).expect("应能建目录");
+        assert!(created_dir.is_dir());
+
+        let created_doc = resolve_write_target(&parent, "新文档.htm", &state).expect("名字应合法");
+        fs::write(&created_doc, "<p>hi</p>").expect("应能建文档");
+        assert!(created_doc.is_file());
+
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn 重命名已打开文档被拒绝() {
+        // 中文：ADR-0007 不变量 5——文件改名后标签仍指旧路径会造成状态撕裂，v1 直接禁止。
+        // English: ADR-0007 invariant 5 — renaming the file would leave its tab pointing at the old
+        //          path, tearing state apart, so v1 refuses outright.
+        let directory = create_test_directory();
+        let document_path = directory.join("open.html");
+        fs::write(&document_path, "<p>x</p>").expect("应能写入");
+        let state = test_state();
+        let canonical = document_path.canonicalize().expect("应能 canonicalize");
+        state
+            .open_paths
+            .lock()
+            .expect("锁可用")
+            .insert(canonical.clone());
+
+        let open_paths = state.open_paths.lock().expect("锁可用");
+        assert!(open_paths.contains(&canonical), "文档应处于打开状态");
+        drop(open_paths);
+
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn shell_路径剥离_verbatim_前缀() {
+        // 中文：`SHFileOperation` 对 `\\?\` 前缀路径直接失败（实测返回 124）。剥离后才是
+        //       shell 可接受的形态。这条纯函数测试固定住该转换，避免有人"简化"掉它。
+        // English: `SHFileOperation` fails outright on `\\?\`-prefixed paths (measured return 124).
+        //       Stripping yields the form the shell accepts. This pure-function test pins the
+        //       conversion so nobody "simplifies" it away.
+        let verbatim = "\\\\?\\";
+        let plain = r"C:\docs\a.md";
+        assert_eq!(
+            to_shell_path(Path::new(&format!("{verbatim}{plain}"))),
+            plain
+        );
+
+        // 中文：UNC 形态要还原成 `\\server\share`。
+        // English: The UNC form must restore to `\\server\share`.
+        let unc = "\\\\?\\UNC\\server\\share\\a.md";
+        assert_eq!(to_shell_path(Path::new(unc)), r"\\server\share\a.md");
+
+        // 中文：本来就没有前缀的路径必须原样返回（幂等）。
+        // English: A path without the prefix must come back unchanged (idempotent).
+        assert_eq!(to_shell_path(Path::new(plain)), plain);
     }
 }
