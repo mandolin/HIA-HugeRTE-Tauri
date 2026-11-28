@@ -82,6 +82,13 @@ export interface CreatableDocumentKind {
  * it this way", while their whole value is "what I write is what is stored".
  */
 export const CREATABLE_DOCUMENT_KINDS: readonly CreatableDocumentKind[] = [
+  // 中文：`defaultName` 同时是**英译字典的键**——默认文件名会显示在树里、Tab 上和行内输入框里，
+  //       属界面产物而不是数据；英文界面下新建文件却叫「新建文档.htm」会立刻露馅（2026-11-28
+  //       英文态审计抓到）。与「新建文件夹」用 `t()` 的做法保持一致。
+  // English: `defaultName` doubles as the **English dictionary key** — the default file name shows in
+  //       the tree, the tab and the inline input, so it is interface output rather than data; a file
+  //       created in the English UI but named 新建文档.htm gives the game away immediately (caught by
+  //       the 2026-11-28 English-mode audit). This matches how "新建文件夹" already goes through `t()`.
   { labelKey: "新建 HTML 文档", defaultName: "新建文档.htm" },
   { labelKey: "新建 Markdown 文档", defaultName: "新建文档.md" },
   { labelKey: "新建文本文档", defaultName: "新建文档.txt" }
@@ -120,7 +127,7 @@ export function initialContentForNewDocument(fileName: string): string {  const 
  * A blank name counts as cancel: clearing the box and pressing Enter means "never mind", and should
  * not produce a "name cannot be empty" error.
  */
-export function promptForEntryName(container: HTMLElement, initialValue: string): Promise<string | null> {
+export function promptForEntryName(container: HTMLElement, initialValue: string, label = "名称"): Promise<string | null> {
   return new Promise<string | null>((resolve) => {
     // 中文：`settled` 保证只结算一次——Enter、Esc、blur 三条路径竞争，先到者胜。
     // English: `settled` guarantees a single resolution — Enter, Esc and blur compete, first wins.
@@ -129,7 +136,7 @@ export function promptForEntryName(container: HTMLElement, initialValue: string)
     input.type = "text";
     input.className = "tree__inline-input";
     input.value = initialValue;
-    input.setAttribute("aria-label", "名称");
+    input.setAttribute("aria-label", label);
 
     const finish = (value: string | null): void => {
       if (settled) return;

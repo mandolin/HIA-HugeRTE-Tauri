@@ -4,6 +4,7 @@ import documentSource from "./document.ts?raw";
 import explorerManagementSource from "./ui/explorer-management.ts?raw";
 import plainTextViewSource from "./ui/plain-text-view.ts?raw";
 import markdownPreviewSource from "./markdown/preview.ts?raw";
+import hugerteCompatibilitySource from "./editor/hugerte-compatibility.ts?raw";
 import { enDictionary, t, tf } from "./ui/strings";
 
 /**
@@ -21,7 +22,14 @@ import { enDictionary, t, tf } from "./ui/strings";
 /** @lang zh-CN 从源码文本提取 t("...") / tf("...") 的键，并做转义还原（反斜杠与引号）。另补抓「标签表」里的文案键——资源树管理的菜单文案集中在 `CREATABLE_DOCUMENT_KINDS`，以纯字符串声明后再经 `t()` 取词，逐字面量扫 t() 会漏掉它们。 / @lang en Extract t("…")/tf("…") keys from source text, unescaping backslashes and quotes. Also picks up label-table keys — the explorer management menu copy lives in `CREATABLE_DOCUMENT_KINDS` as plain string declarations translated later via `t()`, which a literal-only t() scan would miss. */
 function extractKeys(source: string): string[] {
   const keys: string[] = [];
-  const pattern = /\b(?:t|tf)\("((?:[^"\\]|\\.)*)"(?:,\s*\{[^}]*\})?\)/g;
+  // 中文：只匹配键本身，**不试图解析参数对象**——参数里可能有嵌套的 `${...}` 模板与对象字面量，
+  //       早先的 `(?:\{...\})?` 写法遇到嵌套花括号就整条失配，键被漏掉（2026-11-28 孤儿键测试
+  //       抓到 `{summary}：{name}` 未入集）。
+  // English: Match the key only and **do not try to parse the argument object** — arguments can hold
+  //       nested `${...}` template expressions and object literals, and the earlier `(?:{...})?`
+  //       form failed outright on nested braces, dropping the key (the orphan test caught
+  //       `{summary}：{name}` missing from the set on 2026-11-28).
+  const pattern = /\b(?:t|tf)\("((?:[^"\\]|\\.)*)"/g;
   for (const match of source.matchAll(pattern)) {
     // 中文：用 JSON.parse 还原运行时键值——JS 字符串与 JSON 的转义语义一致（\\ → 反斜杠、
     //       \" → 引号）；naive 的逐对替换会把「反斜杠 + 非转义字符」误当转义吃掉反斜杠
@@ -32,12 +40,15 @@ function extractKeys(source: string): string[] {
     //       %APPDATA%HIA — caught by the coverage test on 2026-11-18).
     keys.push(JSON.parse('"' + match[1] + '"'));
   }
-  // 中文：补抓标签表（`labelKey: "..."`）——这些键由 `t(kind.labelKey)` 间接取词，正则扫不到。
-  //       只针对 `labelKey:` 这一特定字段名，避免把任意字符串都当成文案键。
-  // English: Additionally capture label tables (`labelKey: "..."`) — those keys are translated
-  //       indirectly via `t(kind.labelKey)`, invisible to the literal scan. Restricted to the
-  //       `labelKey:` field name so arbitrary strings are not mistaken for copy keys.
-  for (const match of source.matchAll(/\blabelKey:\s*"((?:[^"\\]|\\.)*)"/g)) {
+  // 中文：补抓结构化表里的文案键——`labelKey`（菜单文案）与 `defaultName`（新建文档的默认文件名，
+  //       会显示在树/Tab/输入框里，属界面产物）都经 `t(kind.<field>)` 间接取词，逐字面量扫 t()
+  //       抓不到。限定这两个字段名，避免把任意字符串都当成文案键。
+  // English: Additionally capture copy keys held in structured tables — `labelKey` (menu copy) and
+  //       `defaultName` (the default file name of a new document, shown in the tree/tab/inline
+  //       input, i.e. interface output) are both translated indirectly via `t(kind.<field>)`, which a
+  //       literal-only t() scan cannot see. Restricted to those two field names so arbitrary strings
+  //       are not mistaken for copy keys.
+  for (const match of source.matchAll(/\b(?:labelKey|defaultName):\s*"((?:[^"\\]|\\.)*)"/g)) {
     keys.push(JSON.parse('"' + match[1] + '"'));
   }
   return keys;
@@ -45,7 +56,7 @@ function extractKeys(source: string): string[] {
 
 describe("i18n 字典覆盖（W-hrt-P15）", () => {
   const en = enDictionary();
-  const keys = [mainSource, documentSource, explorerManagementSource, plainTextViewSource, markdownPreviewSource].flatMap(extractKeys);
+  const keys = [mainSource, documentSource, explorerManagementSource, plainTextViewSource, markdownPreviewSource, hugerteCompatibilitySource].flatMap(extractKeys);
 
   it("每个使用的键都有英译（缺失即英文界面回退中文）", () => {
     const missing = keys.filter((key) => en[key] === undefined);

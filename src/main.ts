@@ -42,7 +42,7 @@ import {
 } from "./editor/hugerte-compatibility-config";
 import { registerCompatibilityChecklistPlugin } from "./editor/hugerte-compatibility";
 import { buildSessionRecord, draftTitle, nextDraftId, normalizeSessionRecord, resolveRestoredActiveOrdinal, type DraftRecord, type SessionRecord } from "./session";
-import { getLanguage, setLanguage as setUiLanguage, t, tf } from "./ui/strings";
+import { getLanguage, listSeparator, setLanguage as setUiLanguage, t, tf } from "./ui/strings";
 import { applyFontStack, editorThemeCss, getFontStack, getThemeSetting, resolveTheme, setFontStack, setThemeSetting, THEMES, type ThemeDef } from "./ui/themes";
 import { createIcon, type IconName } from "./ui/icons";
 import { scanContentLineHits } from "./ui/sidebar-search";
@@ -78,7 +78,24 @@ app.innerHTML = `
           <div id="explorer-modes" class="explorer__modes" role="tablist" aria-label="侧栏视图"></div>
           <div class="explorer__panes">
             <div id="explorer-pane-files" class="explorer__pane" data-pane="files">
-              <div class="explorer__head"><span>资源管理 <span id="explorer-scope" class="explorer__scope"></span></span><button id="explorer-refresh" type="button" title="刷新目录树" class="explorer__refresh">⟳</button></div>
+              <!-- 中文：侧栏头部单行三区（维护者 2026-11-28 定案）——左「资源管理」（浏览范围说明改为
+                   Tooltip，不再占行）、中为预留区（后续特殊处理/批量操作按钮）、右为刷新。
+                   Tooltip 用 title 而非自建浮层：说明是纯提示，不承载交互，系统 tooltip 的行为
+                   （延迟、位置、无障碍）已经够用，自建反而多一套需要维护的浮层。 -->
+              <!-- English: One-row, three-zone sidebar head (maintainer decision 2026-11-28) — the
+                   title on the left (the browsing-scope note becomes a tooltip instead of occupying a
+                   row), a reserved zone in the middle (future special/batch actions), refresh on the
+                   right. The note uses a plain title attribute rather than a custom popover: it is a
+                   pure hint with no interaction, and the native tooltip already covers delay,
+                   placement and accessibility — a bespoke surface would only add maintenance. -->
+              <!-- 中文：中间预留区当前为空，不放 aria-hidden——后续放了按钮还需要被辅助技术看到。
+                   English: The reserved middle zone is empty today and deliberately carries no
+                   aria-hidden, since buttons added here must stay visible to assistive tech. -->
+              <div class="explorer__head">
+                <span id="explorer-head-title" class="explorer__head-title">资源管理</span>
+                <span id="explorer-head-actions" class="explorer__head-actions"></span>
+                <button id="explorer-refresh" type="button" title="刷新目录树" class="explorer__refresh">⟳</button>
+              </div>
               <div class="explorer__breadcrumb-row">
                 <button id="explorer-up" type="button" title="向上（浏览上一级目录）" class="explorer__up" aria-label="向上">↑</button>
                 <nav id="explorer-breadcrumb" class="explorer__breadcrumb" aria-label="目录路径"></nav>
@@ -194,7 +211,8 @@ const draftRestoreButton = requiredElement<HTMLButtonElement>("#draft-restore");
 const draftDiscardButton = requiredElement<HTMLButtonElement>("#draft-discard");
 const explorerPanel = requiredElement<HTMLElement>("#explorer");
 const explorerTree = requiredElement<HTMLDivElement>("#explorer-tree");
-const explorerScope = requiredElement<HTMLSpanElement>("#explorer-scope");
+/** @lang zh-CN 侧栏头部标题（「资源管理」）；浏览范围说明以 Tooltip 挂在它上面。 / @lang en The sidebar head title; the browsing-scope note rides on it as a tooltip. */
+const explorerHeadTitle = requiredElement<HTMLElement>("#explorer-head-title");
 const explorerPreview = requiredElement<HTMLDivElement>("#explorer-preview");
 const explorerBreadcrumb = requiredElement<HTMLElement>("#explorer-breadcrumb");
 const explorerUpButton = requiredElement<HTMLButtonElement>("#explorer-up");
@@ -837,12 +855,19 @@ async function openReleasesPageFromMenu(): Promise<void> {
 function renderAppToolbar(): void {
   toolbarButtons.textContent = "";
   /** @lang zh-CN 工具栏按钮定义（图标 + 文字 + 点击行为）。 / @lang en Toolbar button definition (icon + label + click handler). */
-  const buttons: Array<{ icon: Parameters<typeof createIcon>[0]; label: string; title: string; onClick: () => void; pressed?: boolean }> = [
+  // 中文：`entry` 是**与语言无关**的稳定标识——此前用 `definition.label === "历史"` 判定，英文态
+  //       label 变成 "History"，`data-entry` 从不落上，历史下拉既失去按钮下方的锚定，也失去
+  //       「点入口不触发外点关闭」的豁免（英文界面下的真实功能缺陷）。
+  // English: `entry` is a **language-independent** stable id — this was previously decided by
+  //          `definition.label === "历史"`, so in English (label "History") `data-entry` was never
+  //          set, and the history dropdown lost both its anchor under the button and its exemption
+  //          from outside-close (a real functional defect in the English UI).
+  const buttons: Array<{ icon: Parameters<typeof createIcon>[0]; label: string; title: string; onClick: () => void; pressed?: boolean; entry?: string }> = [
     { icon: "file-plus", label: t("新建"), title: t("新建文档 (Ctrl+N)"), onClick: () => void createDocument() },
     { icon: "folder-open", label: t("打开"), title: t("打开文档 (Ctrl+O)"), onClick: () => void openWithDialog() },
     { icon: "device-floppy", label: t("保存"), title: t("保存当前文档 (Ctrl+S)"), onClick: () => void saveDocument(false) },
     { icon: "file-download", label: t("另存为"), title: t("另存为当前格式"), onClick: () => void saveDocument(true) },
-    { icon: "history", label: t("历史"), title: t("最近打开的文件"), onClick: () => void toggleHistoryMenu() },
+    { icon: "history", label: t("历史"), title: t("最近打开的文件"), onClick: () => void toggleHistoryMenu(), entry: "history" },
     { icon: "layout-sidebar-left-collapse", label: t("目录树"), title: t("显示/隐藏目录树"), onClick: () => toggleExplorerFromMenu(), pressed: !explorerHiddenByUser }
   ];
   buttons.forEach((definition, index) => {
@@ -857,10 +882,10 @@ function renderAppToolbar(): void {
     button.type = "button";
     button.className = "app-toolbar__btn";
     button.title = definition.title;
-    // 中文：数据标记供浮层判定"点击入口按钮不触发外点关闭"（如历史下拉）。
+    // 中文：数据标记供浮层判定"点击入口按钮不触发外点关闭"（如历史下拉），值来自定义里的稳定标识。
     // English: A data marker lets floaters exempt "click on its entry button" from outside-close
-    //          (e.g. the history dropdown).
-    if (definition.label === "历史") button.dataset.entry = "history";
+    //          (e.g. the history dropdown); the value comes from the definition's stable id.
+    if (definition.entry) button.dataset.entry = definition.entry;
     if (definition.pressed !== undefined) button.setAttribute("aria-pressed", String(definition.pressed));
     button.appendChild(createIcon(definition.pressed === false ? "layout-sidebar-left-expand" : definition.icon));
     const label = document.createElement("span");
@@ -891,7 +916,13 @@ function refreshDocumentHeader(): void {
   const activeAlias = tabs[activeIndex].alias;
   const display = activeAlias ? `${activeAlias} (${label})` : label;
   const summaryText = summary.total > 1 ? tf("{total} 个文档 · {dirty} 个未保存", { total: summary.total, dirty: summary.dirty }) : (summary.dirty > 0 ? tf("1 个文档 · 1 个未保存") : tf("1 个文档"));
-  documentPath.textContent = `${summaryText}：${summary.dirty > 0 && state().dirty ? "● " : ""}${display}`;
+  // 中文：摘要与文件名之间用字典里的分隔模板——此前硬拼全角「：」，英文态会出现
+  //       "1 document：alpha.html"（2026-11-28 维护者反馈的残留之一）。
+  // English: The summary and file name are joined through a dictionary template — it used to be a
+  //       hard-concatenated full-width colon, which rendered "1 document：alpha.html" in English
+  //       (one of the leaks the maintainer reported on 2026-11-28).
+  const dirtyMark = summary.dirty > 0 && state().dirty ? "● " : "";
+  documentPath.textContent = tf("{summary}：{name}", { summary: summaryText, name: `${dirtyMark}${display}` });
   document.title = `${state().dirty ? "● " : ""}${display} — HIA HugeRTE`;
   // 中文：状态栏「保存状态」跟随活动 Tab 的脏标记（W-hrt-P14 F4）。
   // English: The status bar's save state follows the active tab's dirty flag (W-hrt-P14 F4).
@@ -1509,6 +1540,20 @@ async function createEditorInstance(): Promise<Editor> {
   const created = instances[0] ?? null;
   if (!created) throw new Error(t("HugeRTE 未能创建编辑器实例。"));
   editor = created;
+  // 中文：编辑器可访问名必须在这里贴——`applyShellLanguage()` 只作用于**当次**的 DOM，而
+  //       HugeRTE 初始化会把目标 textarea 藏起来并按模板重建周边节点；语言切换时的顺序是
+  //       「先 applyShellLanguage（设成英文）→ 再 rebuildEditorForLanguage（重建实例）」，重建
+  //       会把 aria-label 还原成骨架模板里的中文（2026-11-28 维护者反馈的残留之一）。
+  //       把设置放在实例创建之后，两条路径（首次启动 / 语言切换）都能拿到当前语言。
+  // English: The editor's accessible name must be applied here — `applyShellLanguage()` only touches
+  //       the DOM as it exists at that moment, while HugeRTE's init hides the target textarea and
+  //       rebuilds surrounding nodes from the template. A language switch runs
+  //       "applyShellLanguage (sets English) → rebuildEditorForLanguage (recreates)", and the
+  //       recreation restores the aria-label from the Chinese skeleton template (one of the leaks the
+  //       maintainer reported on 2026-11-28). Applying it after instance creation covers both paths
+  //       (first start and switch) with the current language.
+  editorTarget.setAttribute("aria-label", t("HTML 文档编辑器"));
+  created.getBody()?.setAttribute("aria-label", t("HTML 文档编辑器"));
   // 中文：编辑 iframe 内的 mousedown 转发给活动浮层关闭器——iframe 是独立文档，外壳级外点监听
   //       收不到里面的点击；用户点击编辑区时浮动面板（历史/设置/面包屑下拉）必须关闭
   //       （2026-11-14 外点关闭修复的 iframe 缺口）。
@@ -2139,7 +2184,7 @@ async function toggleSettingsPanel(): Promise<void> {
     assocPath.hidden = !(registered && currentExe);
     assocNote.textContent = registered
       ? t("已注册到 Windows「打开方式」列表（未设为默认）。在系统中选择本应用时，Windows 会把文件路径传给本程序。")
-      : "注册后本应用会出现在 Windows「打开方式」列表中。不会设为默认打开程序，也不修改系统的默认应用设置。";
+      : t("注册后本应用会出现在 Windows「打开方式」列表中。不会设为默认打开程序，也不修改系统的默认应用设置。");
   };
 
   /** @lang zh-CN 状态载荷（Rust `AssociationStatus`；见模块级缓存说明）。 / @lang en The status payload (Rust `AssociationStatus`; see the module-level cache note). */
@@ -2517,9 +2562,12 @@ function formatOpenedAt(stamp: string): string {
   if (Number.isNaN(date.getTime())) return "";
   const now = Date.now();
   const diffMinutes = Math.round((now - date.getTime()) / 60000);
-  if (diffMinutes < 1) return "刚刚";
-  if (diffMinutes < 60) return `${diffMinutes} 分钟前`;
-  if (diffMinutes < 60 * 24) return `${Math.round(diffMinutes / 60)} 小时前`;
+  // 中文：相对时间三档走字典——此前硬编码中文，英文态历史菜单会整片中文。
+  // English: The three relative-time buckets go through the dictionary — they used to be hard-coded
+  //          Chinese, leaving a whole Chinese block in the English history menu.
+  if (diffMinutes < 1) return t("刚刚");
+  if (diffMinutes < 60) return tf("{minutes} 分钟前", { minutes: diffMinutes });
+  if (diffMinutes < 60 * 24) return tf("{hours} 小时前", { hours: Math.round(diffMinutes / 60) });
   return date.toISOString().slice(0, 10);
 }
 
@@ -2757,7 +2805,6 @@ async function renderExplorerTree(): Promise<void> {
     return;
   }
   updateExplorerVisibility();
-  explorerScope.textContent = t("浏览：可逐级导航（文档内容引用仍限于文档目录作用域）");
   renderRootSource();
   renderBreadcrumb();
   const rootRow = buildTreeRow(
@@ -3233,7 +3280,10 @@ function buildTreeMenuItems(entryPath: string, isDir: boolean): Array<{ label: s
   const items: Array<{ label: string; disabled?: boolean; danger?: boolean; separator?: boolean; run?: () => void }> = [];
   if (isDir) {
     for (const kind of CREATABLE_DOCUMENT_KINDS) {
-      items.push({ label: t(kind.labelKey), run: () => { void createEntryInDirectory(parentDir, "document", kind.defaultName); } });
+      // 中文：默认名走 `t()`——与「新建文件夹」一致；英文界面新建即得 "New document.htm"。
+      // English: The default name goes through `t()` like "新建文件夹"; the English UI therefore
+      //          creates "New document.htm".
+      items.push({ label: t(kind.labelKey), run: () => { void createEntryInDirectory(parentDir, "document", t(kind.defaultName)); } });
     }
     items.push({ label: t("新建文件夹"), run: () => { void createEntryInDirectory(parentDir, "directory", t("新建文件夹")); } });
     items.push({ separator: true, label: "" });
@@ -3340,7 +3390,7 @@ function openDocumentAbsolutePaths(): string[] {
  * a wasted step.
  */
 async function createEntryInDirectory(parentDir: string, kind: "directory" | "document", defaultName: string): Promise<void> {
-  const name = await promptForEntryName(explorerTree, defaultName);
+  const name = await promptForEntryName(explorerTree, defaultName, t("名称"));
   if (!name) return;
   try {
     if (kind === "directory") {
@@ -3384,7 +3434,7 @@ async function renameEntry(entryPath: string): Promise<void> {
   const currentName = pathLeafName(entryPath);
   const row = explorerTree.querySelector<HTMLElement>(`.tree__row[data-path="${CSS.escape(entryPath)}"]`);
   const host = row ?? explorerTree;
-  const newName = await promptForEntryName(host, currentName);
+  const newName = await promptForEntryName(host, currentName, t("名称"));
   if (!newName || newName === currentName) return;
   try {
     const renamed = await invoke<string>("rename_explorer_entry", { parentDir, name: currentName, newName });
@@ -3845,11 +3895,14 @@ function applyShellLanguage(): void {
   if (editorArea) editorArea.setAttribute("aria-label", t("HTML 文档编辑器"));
   const sourceArea = document.getElementById("source-editor");
   if (sourceArea) sourceArea.setAttribute("aria-label", t("HTML 源码编辑区"));
-  // 中文：侧栏头部「资源管理」与刷新按钮标题。
-  const head = explorerPanel.querySelector(".explorer__head > span");
-  if (head && head.firstChild) {
-    head.firstChild.nodeValue = `${t("资源管理")} `;
-  }
+  // 中文：源码面板容器自身的 aria-label 此前漏翻（模板写死「源码视图」，字典里连键都没有）。
+  // English: The source pane container's own aria-label was missed (the template hard-coded
+  //          "源码视图" and the dictionary did not even carry the key).
+  sourcePane.setAttribute("aria-label", t("源码视图"));
+  // 中文：侧栏头部「资源管理」文字与它的 Tooltip（浏览范围说明），以及刷新按钮标题。
+  // English: The sidebar head title, its tooltip (the browsing-scope note), and the refresh label.
+  explorerHeadTitle.textContent = t("资源管理");
+  explorerHeadTitle.title = t("浏览：可逐级导航（文档内容引用仍限于文档目录作用域）");
   const refreshTitle = explorerPanel.querySelector("#explorer-refresh") as HTMLElement | null;
   if (refreshTitle) refreshTitle.title = t("刷新目录树");
   // 中文：面包屑行的「向上」按钮标题。
@@ -3885,6 +3938,21 @@ function rebuildShellChrome(): void {
   renderSidebarModeStrip();
   refreshOutlineIfVisible();
   refreshSearchIfVisible();
+  // 中文：侧栏资源视图的**已渲染内容**也要重建——面包屑（「此电脑」「显示同级文件夹」）、根来源
+  //       指示条（「文档目录」「设定工作目录…」）与树的展开/收起 caret 标题都由渲染时取词生成，
+  //       不在 `applyShellLanguage` 的逐元素覆盖清单内；不重建就会整片停在中文字面量上
+  //       （2026-11-28 维护者反馈）。树只在有浏览根时重渲，未设定时保持隐藏。
+  // English: The files view's **rendered content** must be rebuilt too — the breadcrumb ("This PC",
+  //       "Show sibling folders"), the root-source strip ("Document folder", "Set working folder…")
+  //       and the tree's expand/collapse caret titles are produced by their renderers, so they are
+  //       not covered by applyShellLanguage's element-by-element pass; without this rebuild they stay
+  //       on the Chinese literals (maintainer feedback 2026-11-28). The tree re-renders only when a
+  //       browsing root exists; otherwise it stays hidden.
+  if (explorerRootPath !== "") {
+    renderRootSource();
+    renderBreadcrumb();
+    void renderExplorerTree();
+  }
 }
 
 function renderSidebarModeStrip(): void {
@@ -4376,7 +4444,7 @@ function renderGlobalSearchOutcome(outcome: SearchOutcome, query: string): void 
     if (outcome.skippedSize > 0) skips.push(tf("{count} 个超大", { count: outcome.skippedSize }));
     if (outcome.skippedEncoding > 0) skips.push(tf("{count} 个非 UTF-8", { count: outcome.skippedEncoding }));
     hint.textContent = skips.length > 0
-      ? tf("未找到命中（已扫描 {scanned} 个文档；跳过 {skips}）", { scanned: outcome.scannedFiles, skips: skips.join("、") })
+      ? tf("未找到命中（已扫描 {scanned} 个文档；跳过 {skips}）", { scanned: outcome.scannedFiles, skips: skips.join(listSeparator()) })
       : t("未找到命中");
     explorerSearchResults.appendChild(hint);
     return;
@@ -4983,9 +5051,9 @@ function renderDraftBanner(): void {
   const named = pendingDrafts.filter((draft) => draft.origin !== null).map((draft) => draftTitle(draft.origin));
   const untitledCount = pendingDrafts.length - named.length;
   const parts: string[] = [];
-  if (named.length > 0) parts.push(named.slice(0, 3).join("、") + (named.length > 3 ? t(" 等") : ""));
+  if (named.length > 0) parts.push(named.slice(0, 3).join(listSeparator()) + (named.length > 3 ? t(" 等") : ""));
   if (untitledCount > 0) parts.push(tf("{untitled} 份未命名文档", { untitled: untitledCount }));
-  draftBannerText.textContent = tf("检测到 {count} 份上次会话的未保存草稿（{list}）", { count: pendingDrafts.length, list: parts.join("、") });
+  draftBannerText.textContent = tf("检测到 {count} 份上次会话的未保存草稿（{list}）", { count: pendingDrafts.length, list: parts.join(listSeparator()) });
   draftBanner.hidden = false;
 }
 

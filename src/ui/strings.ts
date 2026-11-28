@@ -46,6 +46,22 @@ const EN: Record<string, string> = {
   "未保存草稿": "Unsaved drafts",
   "HTML 文档编辑器": "HTML document editor",
   "HTML 源码编辑区": "HTML source editor",
+  "源码视图": "Source view",
+  "名称": "Name",
+  "纯文本粘贴需要剪贴板权限，请使用 Ctrl+Shift+V。": "Pasting plain text needs clipboard permission — use Ctrl+Shift+V.",
+  // 中文：新建文档的**默认文件名**（会显示在树/Tab/输入框里，属界面产物）。
+  // English: The **default file name** for a new document (it shows in the tree, the tab and the
+  //          inline input, so it is interface output).
+  "新建文档.htm": "New document.htm",
+  "新建文档.md": "New document.md",
+  "新建文档.txt": "New document.txt",
+  // 中文：相对时间（历史下拉）。中文「刚刚 / N 分钟前 / N 小时前」，英文取短形——
+  //       历史菜单一行放不下 "minutes"。
+  // English: Relative times (history dropdown). Chinese uses 刚刚 / N 分钟前 / N 小时前; English
+  //          stays short because the one-line history menu cannot fit "minutes".
+  "刚刚": "just now",
+  "{minutes} 分钟前": "{minutes} min ago",
+  "{hours} 小时前": "{hours} hr ago",
   // 侧栏（资源视图）
   "资源管理": "Files",
   "刷新目录树": "Refresh the file tree",
@@ -146,6 +162,12 @@ const EN: Record<string, string> = {
   "{total} 个文档 · {dirty} 个未保存": "{total} documents · {dirty} unsaved",
   "1 个文档 · 1 个未保存": "1 document · 1 unsaved",
   "1 个文档": "1 document",
+  // 中文：头部摘要与文件名之间的分隔（中文全角冒号，英文半角冒号 + 空格）——此前直接硬拼全角
+  //       「：」，英文态会显示成 "1 document：alpha.html"。
+  // English: Separator between the header summary and the file name (Chinese full-width colon;
+  //          English half-width colon plus a space). It used to be hard-concatenated as a full-width
+  //          colon, which rendered "1 document：alpha.html" in English.
+  "{summary}：{name}": "{summary}: {name}",
   "● 未保存": "● Unsaved",
   "已保存": "Saved",
   "字符 {chars} · 词 {words}": "Characters {chars} · Words {words}",
@@ -409,4 +431,17 @@ export function tf(key: string, params?: Record<string, string | number>): strin
 /** @lang zh-CN 英文字典只读暴露（契约/一致性测试断言键覆盖用）。 / @lang en Read-only exposure of the English dictionary (used by contract/consistency tests asserting key coverage). */
 export function enDictionary(): Readonly<Record<string, string>> {
   return EN;
+}
+
+/**
+ * @lang zh-CN
+ * 列表连接符：中文用顿号「、」，英文用逗号加空格。列表分隔符是语言属性而不是数据格式，
+ * 直接 `join("、")` 会让英文界面出现中文标点。
+ * @lang en
+ * List separator: Chinese uses the enumeration comma 、, English uses a comma plus space. The
+ * separator is a language property, not a data format — a bare `join("、")` would put Chinese
+ * punctuation into the English interface.
+ */
+export function listSeparator(): string {
+  return currentLanguage === "zh-Hans" ? "、" : ", ";
 }

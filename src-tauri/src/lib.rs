@@ -3336,8 +3336,7 @@ mod tests {
         // 中文：直接调用命令函数（含空白守卫 + canonicalize + 走查），补齐单测与 IPC 之间的层。
         // English: Call the command function directly (blank guard + canonicalize + walk) to cover the
         //          layer between unit tests and IPC.
-        let root = create_search_fixture(&[("s.md", "发布
-")]);
+        let root = create_search_fixture(&[("s.md", "发布\n")]);
         let outcome = tauri::async_runtime::block_on(search_documents(
             root.to_string_lossy().into_owned(),
             "发布".into(),

@@ -337,9 +337,18 @@ body.source-resizing { cursor: col-resize; user-select: none; }
    English: While dragging, lock the cursor and suppress text selection (avoids stray selection
    when the captured pointer crosses the editor iframe). */
 body.explorer-resizing { cursor: col-resize; user-select: none; }
-.explorer__head { display: flex; align-items: center; justify-content: space-between; gap: .3rem; padding: .45rem .6rem; border-bottom: 1px solid var(--c-border-2); font-size: .8rem; color: var(--c-text-2); }
-.explorer__scope { display: block; color: var(--c-text-muted); font-size: .72rem; }
-.explorer__refresh { border: none; background: transparent; color: var(--c-text-2); cursor: pointer; font: inherit; }
+/* 中文：侧栏头部单行三区（维护者 2026-11-28 定案）——左「资源管理」标题（浏览范围说明改为其
+   Tooltip，不再占一行），中间预留区供后续特殊处理/批量操作按钮，右侧刷新。
+   English: One-row, three-zone sidebar head (maintainer decision 2026-11-28) — the title on the
+   left (its browsing-scope note moved into a tooltip so it no longer consumes a row), a reserved
+   middle zone for future special/batch actions, and refresh on the right. */
+.explorer__head { display: flex; align-items: center; gap: .4rem; padding: .45rem .6rem; border-bottom: 1px solid var(--c-border-2); font-size: .8rem; color: var(--c-text-2); }
+/* 中文：标题不收缩，中间预留区吃掉全部剩余宽度，从而把刷新按钮顶到最右。
+   English: The title never shrinks and the reserved zone absorbs all remaining width, which is what
+   pushes refresh to the far right. */
+.explorer__head-title { flex: 0 0 auto; }
+.explorer__head-actions { flex: 1 1 auto; display: flex; align-items: center; justify-content: flex-end; gap: .3rem; min-width: 0; }
+.explorer__refresh { flex: 0 0 auto; border: none; background: transparent; color: var(--c-text-2); cursor: pointer; font: inherit; }
 .explorer__refresh:hover { color: var(--c-accent); }
 
 /* 中文：面包屑地址栏（仿 Win11 资源管理器，维护者 2026-11-10 定案）：每个路径段是"药丸"，

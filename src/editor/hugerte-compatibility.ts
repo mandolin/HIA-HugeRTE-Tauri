@@ -1,4 +1,5 @@
 import hugerte, { type Editor } from "hugerte";
+import { t } from "../ui/strings";
 
 const CHECKLIST_SELECTOR = "ul.tox-checklist,ol.tox-checklist,ul.htmlv-checklist,ol.htmlv-checklist";
 const CHECKLIST_ITEM_SELECTOR = "li.tox-checklist-item,li.htmlv-checklist-item";
@@ -81,7 +82,7 @@ async function pasteIntoEditor(editor: Editor, mode: "html" | "text"): Promise<v
   }
 
   if (mode === "html") editor.execCommand("Paste");
-  else editor.notificationManager.open({ text: "纯文本粘贴需要剪贴板权限，请使用 Ctrl+Shift+V。", type: "warning" });
+  else editor.notificationManager.open({ text: t("纯文本粘贴需要剪贴板权限，请使用 Ctrl+Shift+V。"), type: "warning" });
 }
 
 function insertClipboardHtml(editor: Editor, html: string): void {
