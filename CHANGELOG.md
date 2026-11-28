@@ -14,6 +14,9 @@ Entries accumulate here until the `2.0.0` release; this line ships no intermedia
 - The **Insert local image** action copies the selected image into the HTML document's `assets/` folder and inserts a relative reference. On a name collision, Windows keeps the original and assigns the copy a new name.
 - The delete confirmation names the entry and asks to move it to the Recycle Bin. If the location cannot use the Recycle Bin, Windows requests separate confirmation before permanent deletion.
 - Write permission is limited to the open document's folder and its subfolders, plus the working directory when the document lives inside it. The application never accepts an arbitrary write path from the interface layer, and no general-purpose filesystem capability was added.
+- Added a **working-folder search scope** to the sidebar: alongside the existing search across open tabs, documents can now be searched across the working folder (or the active document's folder when no working folder is set). Results are grouped by file with source line numbers and context, and clicking one opens the file at that line. Only HTML, Markdown and plain-text documents are searched; binary files, files over 4 MB and non-UTF-8 files are skipped.
+- **Recent files** now marks entries whose file no longer exists, so a stale path is visible before clicking it.
+- Added an **element path indicator** to the status bar showing the HTML element hierarchy at the caret (for example `p > strong`) while editing an HTML document.
 
 ## v1.2.0 - 2026-11-19
 

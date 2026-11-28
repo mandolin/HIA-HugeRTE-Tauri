@@ -148,6 +148,11 @@ app.innerHTML = `
          operation messages stay at the toolbar's right end (#document-status). -->
     <footer id="statusbar" class="statusbar" role="status" aria-label="状态栏">
       <span id="status-save" class="statusbar__item">已保存</span>
+      <!-- 中文：元素路径（W-hrt-P19 回填 W-hrt-P14 F4 移除项）——仅 HTML 通道显示，
+           NodeChange 时由 updateStatusPath() 填充。 -->
+      <!-- English: The element path (W-hrt-P19 restoring the item removed by W-hrt-P14 F4) — shown
+           on the HTML channel only, filled by updateStatusPath() on NodeChange. -->
+      <span id="status-path" class="statusbar__item statusbar__item--path" hidden></span>
       <span id="status-count" class="statusbar__item">字符 0 · 词 0</span>
       <span id="status-cursor" class="statusbar__item">行 1 · 列 1</span>
       <span id="status-format" class="statusbar__item statusbar__item--end" hidden></span>
@@ -180,6 +185,8 @@ const statusbarCount = requiredElement<HTMLSpanElement>("#status-count");
 const statusbarCursor = requiredElement<HTMLSpanElement>("#status-cursor");
 /** @lang zh-CN 文本通道格式标识，位于编码之前。 / @lang en Text-channel format label, just before the encoding. */
 const statusbarFormat = requiredElement<HTMLSpanElement>("#status-format");
+/** @lang zh-CN 状态栏元素路径项（W-hrt-P19 回填 W-hrt-P14 F4 移除项；仅 HTML 通道显示）。 / @lang en The status-bar element-path item (W-hrt-P19 restoring what W-hrt-P14 F4 removed; HTML channel only). */
+const statusbarPath = requiredElement<HTMLSpanElement>("#status-path");
 /** @lang zh-CN 草稿恢复提示条（W-hrt-P14 F7）：文案 + 恢复/丢弃按钮。 / @lang en The draft-recovery banner (W-hrt-P14 F7): copy plus restore/discard buttons. */
 const draftBanner = requiredElement<HTMLDivElement>("#draft-banner");
 const draftBannerText = requiredElement<HTMLSpanElement>("#draft-banner-text");
@@ -893,6 +900,11 @@ function refreshDocumentHeader(): void {
   const format = editorFormat(state().path);
   statusbarFormat.hidden = usesRichTextEditor(format);
   statusbarFormat.textContent = format === "markdown" ? "Markdown" : t("纯文本");
+  // 中文：元素路径仅 HTML 通道显示（纯文本无元素结构）；切 Tab 时先隐藏，NodeChange 事件再填充。
+  // English: The element path shows on the HTML channel only (plain text has no element structure);
+  //       hidden on tab switch, then refilled by NodeChange events.
+  statusbarPath.hidden = usesRichTextEditor(format) ? false : true;
+  if (statusbarPath.hidden) statusbarPath.textContent = "";
   renderTabStrip();
 }
 
@@ -1354,6 +1366,55 @@ function updateStatusCursor(): void {
 
 /**
  * @lang zh-CN
+ * 把状态栏元素路径更新为光标所在位置的 DOM 祖先链（W-hrt-P19 回填 `W-hrt-P14` F4 移除项）。
+ * 形如 `body > p > strong`，与 HugeRTE 内置元素路径的语义一致。
+ *
+ * - **仅 HTML 通道显示**：纯文本没有元素结构（`activeUsesRichText()` 为假时隐藏）；
+ * - 选中多个块时以**选区起点**为准（与行列计数同源，两处数字所指一致）；
+ * - `body` 自身省略（路径起点恒定，显示出来是噪声）。
+ * @lang en
+ * Update the status-bar element path to the DOM ancestor chain at the caret (W-hrt-P19 restoring
+ * what `W-hrt-P14` F4 removed). Shaped like `body > p > strong`, matching HugeRTE's built-in element
+ * path semantics.
+ *
+ * - **HTML channel only**: plain text has no element structure (hidden when `activeUsesRichText()`
+ *   is false);
+ * - With a multi-block selection the **selection start** wins (same source as the line-column
+ *   counters, so both numbers refer to the same spot);
+ * - `body` itself is omitted (a constant path start is noise).
+ */
+function updateStatusPath(): void {
+  if (!editor || !activeUsesRichText()) {
+    statusbarPath.hidden = true;
+    return;
+  }
+  // 中文：起点节点 = 选区所在的深层节点；从它向上走到 body，倒序拼链。
+  // English: Start node = the deepest node at the selection; walk up to body and join reversed.
+  const startNode = editor.selection.getNode();
+  if (!startNode) {
+    statusbarPath.hidden = true;
+    return;
+  }
+  const segments: string[] = [];
+  let current: Node | null = startNode;
+  while (current && current !== editor.getBody()) {
+    if (current.nodeType === Node.ELEMENT_NODE) {
+      segments.push((current as Element).tagName.toLowerCase());
+    }
+    current = current.parentNode;
+  }
+  if (segments.length === 0) {
+    statusbarPath.hidden = true;
+    return;
+  }
+  statusbarPath.hidden = false;
+  const path = segments.reverse().join(" > ");
+  statusbarPath.textContent = path;
+  statusbarPath.title = path;
+}
+
+/**
+ * @lang zh-CN
  * 构建编辑器初始化选项（W-hrt-P15 热切换改造）：抽成函数使**语言切换时可销毁重建编辑器实例**
  * ——`language` 是 init 选项，无法运行时修改；重建期间保留当前文档内容与光标（调用方负责）。
  * @lang en
@@ -1478,6 +1539,10 @@ async function createEditorInstance(): Promise<Editor> {
   //       node changes, keyup/click cover movement inside one node, SetContent covers the initial
   //       position after wholesale content swaps.
   created.on("NodeChange keyup click focus SetContent", updateStatusCursor);
+  // 中文：元素路径与行列同事件驱动（W-hrt-P19 回填）——同一批事件里两个指示器同步刷新。
+  // English: The element path shares the cursor events (W-hrt-P19 restoration) — both indicators
+  //          refresh within the same event batch.
+  created.on("NodeChange keyup click focus SetContent", updateStatusPath);
   return created;
 }
 
@@ -1856,14 +1921,23 @@ async function toggleHistoryMenu(): Promise<void> {
       pathSpan.title = entry.path;
       const meta = document.createElement("span");
       meta.className = "history-item__meta";
-      meta.textContent = formatOpenedAt(entry.openedAt);
+      // 中文：失效条目灰显并标注「文件不存在」（池 5）——点击仍允许：文件可能临时不可见
+      //       （网络盘、拔出的可移动介质），openFromPath 的错误状态就是用户的反馈通道；
+      //       存在性由 Rust 端 load 时统一 stat（见 RecentFileEntryPayload）。
+      // English: Missing entries render dimmed with a "missing" badge (pool 5) — clicking stays
+      //       possible: the file may be temporarily invisible (network drive, unplugged removable
+      //       media) and openFromPath's error status is the user's feedback channel. Existence is
+      //       stat-ed once in Rust at load time (see RecentFileEntryPayload).
+      if (!entry.exists) {
+        meta.textContent = t("文件不存在");
+        row.classList.add("history-item--missing");
+        row.title = t("文件不存在");
+      } else {
+        meta.textContent = formatOpenedAt(entry.openedAt);
+      }
       row.append(pathSpan, meta);
       row.addEventListener("click", () => { menu.remove(); void openFromPath(entry.path); });
       menu.appendChild(row);
-      // 中文：失效检测在打开时自然发生（openFromPath 报错并显示状态）；灰显需同步探测，首版
-      //       以 Rust 读取结果为准——避免逐条 stat 的成本，保持菜单打开迅速。
-      // English: Missing files surface naturally on open (openFromPath shows the error); dimming
-      //       would need per-entry stat probes — skipped in v1 to keep the menu instant.
     }
     const footer = document.createElement("div");
     footer.className = "history-menu__foot";
@@ -2529,7 +2603,7 @@ function formatError(error: unknown): string {
 interface TreeEntryPayload { name: string; isDir: boolean; size: number; isSupportedAsset: boolean; }
 
 /** @lang zh-CN 历史记录条目（recent_files_load 返回；path 为打开时刻的完整路径）。 / @lang en A recent-file entry (from recent_files_load; path is the full path at open time). */
-interface RecentFileEntryPayload { path: string; openedAt: string; }
+interface RecentFileEntryPayload { path: string; openedAt: string; exists: boolean; }
 
 /** @lang zh-CN 「不记录模式」开关（ADR-0004 第 3 条）：开启后不写新记录也不删除旧记录。 / @lang EN "No-record mode" (ADR-0004 §3): when on, neither new records are written nor old ones removed. */
 let historyDisabled = localStorage.getItem("hia-hugerte.history-disabled") === "1";

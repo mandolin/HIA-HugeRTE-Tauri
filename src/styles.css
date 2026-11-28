@@ -473,6 +473,9 @@ body.explorer-resizing { cursor: col-resize; user-select: none; }
 .statusbar { display: flex; align-items: center; gap: .9rem; padding: .22rem .75rem; background: var(--c-strip-bg); border-top: 1px solid var(--c-border-2); color: var(--c-text-2); font-size: .76rem; min-height: 1.7rem; }
 .statusbar__item { white-space: nowrap; }
 .statusbar__save--dirty { color: var(--c-danger); font-weight: 600; }
+/* 中文：状态栏元素路径（W-hrt-P19 回填）——允许截断但完整路径在 title。 */
+/* English: The status-bar element path (W-hrt-P19 restoration) — truncatable, full path in title. */
+.statusbar__item--path { overflow: hidden; text-overflow: ellipsis; max-width: 16rem; color: var(--c-text-2); }
 .statusbar__item--end { margin-left: auto; color: var(--c-text-muted); }
 #status-format:not([hidden]) { color: var(--c-text); font-weight: 600; }
 #status-format:not([hidden]) + .statusbar__item--end { margin-left: 0; }
@@ -570,6 +573,11 @@ body.explorer-resizing { cursor: col-resize; user-select: none; }
 .history-item:hover { background: var(--c-hover); }
 .history-item__path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .history-item__meta { color: var(--c-text-muted); font-size: .74rem; white-space: nowrap; }
+/* 中文：失效历史条目（W-hrt-P19 池 5）——整行灰显弱化，但保持可点击（文件可能临时不可见）。 */
+/* English: A missing history entry (W-hrt-P19 pool 5) — dimmed, yet still clickable (the file may
+   be temporarily invisible, e.g. an unplugged drive). */
+.history-item--missing { opacity: .5; }
+.history-item--missing .history-item__meta { color: var(--c-danger); }
 .history-menu__foot { padding: .4rem .7rem; border-top: 1px solid var(--c-border-3); color: var(--c-text-disabled); font-size: .72rem; }
 
 /* 中文：设置面板（基线原型 v1，维护者 2026-11-13 确认）——与历史下拉同层（fixed 定位、同一阴影与

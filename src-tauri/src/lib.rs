@@ -1105,16 +1105,42 @@ async fn autosave_clear() {
     }
 }
 
-/// 中文：读取历史列表；文件缺失/损坏一律返回空列表（历史不是关键路径，ADR-0004 第 5 条）。
+/// 中文：历史菜单的条目负载——在磁盘记录之上加 `exists`（打开时刻的路径现在是否仍存在）。
+/// `RecentFileEntry` 是**磁盘 JSON 形态**（契约 §4），不得混入运行时字段；本结构隔离两者。
+/// `exists` 在 Rust 端统一 stat——≤50 条、一次菜单打开的成本可忽略，且避免前端逐条发 IPC。
+/// English: The history-menu payload — adds `exists` (does the path recorded at open time still
+/// exist?) on top of the disk record. `RecentFileEntry` is the **on-disk JSON shape** (contract §4);
+/// runtime fields stay in this separate struct. The stats run here, once per menu open — at most
+/// 50 entries, negligible; the frontend never issues per-entry IPCs.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecentFileEntryPayload {
+    path: String,
+    opened_at: String,
+    exists: bool,
+}
+
+/// 中文：读取历史菜单条目（带存在性探测）；文件缺失/损坏一律返回空列表（历史不是关键路径，ADR-0004 第 5 条）。
+/// English: Load history-menu entries with existence probing; missing/corrupt file yields an empty
+/// list (history is not a critical path, ADR-0004 §5).
 #[tauri::command]
-fn recent_files_load() -> Vec<RecentFileEntry> {
+fn recent_files_load() -> Vec<RecentFileEntryPayload> {
     let Some(path) = recent_files_path(false) else {
         return Vec::new();
     };
     fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<RecentFilesFile>(&text).ok())
-        .map(|file| file.entries)
+        .map(|file| {
+            file.entries
+                .into_iter()
+                .map(|entry| RecentFileEntryPayload {
+                    exists: Path::new(&entry.path).exists(),
+                    path: entry.path,
+                    opened_at: entry.opened_at,
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 

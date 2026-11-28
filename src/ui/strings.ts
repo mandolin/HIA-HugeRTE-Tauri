@@ -288,6 +288,10 @@ const EN: Record<string, string> = {
   "{label}（需先打开文档）": "{label} (open a document first)",
   "请先打开或保存一个文档，再插入图片。": "Open or save a document before inserting an image.",
   "已插入图片 {name}（{relativePath}）": "Image inserted: {name} ({relativePath})",
+  // 中文：历史失效条目（W-hrt-P19 池 5）。「文件不存在」同时用作菜单标注与悬浮提示。
+  // English: A missing history entry (W-hrt-P19 pool 5). "文件不存在" doubles as the menu badge
+  //          and the hover title.
+  "文件不存在": "File not found",
   // 中文：全局搜索范围与结果（W-hrt-P18）。「工作目录」沿用 P17 的既有键。
   // English: Global search scope and results (W-hrt-P18). "工作目录" reuses the existing P17 key.
   "在工作目录的全部文档中查找…": "Search every document in the working folder…",
