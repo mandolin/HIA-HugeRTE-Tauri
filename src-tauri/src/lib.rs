@@ -55,16 +55,14 @@ struct DocumentState {
 /// so `\r\n` and a missing trailing newline survive all the way back to the write. This is the
 /// fidelity requirement decided in ADR-0008 — this project never rewrites the user's bytes.
 fn read_document(path: &Path, state: &DocumentState) -> Result<DocumentPayload, String> {
-    if !is_supported_document_path(path) {
-        return Err(
-            "[file.unsupported_type] 仅支持 .htm/.html、.md/.markdown 与 .txt/.text/.log 文件。"
-                .into(),
-        );
-    }
+    let format = document_format(path).ok_or(UNSUPPORTED_DOCUMENT)?;
 
     let canonical_path = path
         .canonicalize()
         .map_err(|error| format!("[file.not_found] 无法访问文件：{error}"))?;
+    if document_format(&canonical_path) != Some(format) {
+        return Err(UNSUPPORTED_DOCUMENT.into());
+    }
     if !canonical_path.is_file() {
         return Err("[file.not_a_file] 指定路径不是普通文件。".into());
     }
@@ -77,10 +75,7 @@ fn read_document(path: &Path, state: &DocumentState) -> Result<DocumentPayload, 
         .map_err(|_| "[file.state_failed] 文档权限状态不可用。".to_string())?
         .insert(canonical_path.clone());
 
-    let base_dir = canonical_path
-        .parent()
-        .map(|parent| parent.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let base_dir = document_base_dir(&canonical_path);
 
     Ok(DocumentPayload {
         path: canonical_path.to_string_lossy().into_owned(),
@@ -134,15 +129,59 @@ fn write_authorized_document(
 /// supplied by the frontend — each side keeps its own whitelist, pinned to the same set by
 /// `docs/contract-freeze.md` §1 and the contract tests (the frontend counterpart is
 /// `src/document-format.ts`; its extension groups must match this function).
+/// 中文：由原生文件扩展名识别的格式，首个扩展名用于另存补全。
+/// English: Native document family. Its first extension is the Save As default.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DocumentFormat {
+    extensions: &'static [&'static str],
+    label: [&'static str; 2],
+}
+
+/// 中文：三类格式共用的原生过滤及扩展名规则。
+/// English: Native filters and extension rules shared by the three document families.
+const HTML_FORMAT: DocumentFormat = DocumentFormat {
+    extensions: &["html", "htm"],
+    label: ["HTML 文档", "HTML documents"],
+};
+const MARKDOWN_FORMAT: DocumentFormat = DocumentFormat {
+    extensions: &["md", "markdown"],
+    label: ["Markdown 文档", "Markdown documents"],
+};
+const TEXT_FORMAT: DocumentFormat = DocumentFormat {
+    extensions: &["txt", "text", "log"],
+    label: ["纯文本", "Plain-text documents"],
+};
+const DOCUMENT_FORMATS: [DocumentFormat; 3] = [HTML_FORMAT, MARKDOWN_FORMAT, TEXT_FORMAT];
+
+/// 中文：统一给不受支持的路径反馈允许的扩展名。
+/// English: List the accepted extensions when a path is unsupported.
+const UNSUPPORTED_DOCUMENT: &str =
+    "[file.unsupported_type] 仅支持 .htm/.html、.md/.markdown 与 .txt/.text/.log 文件。";
+
+/// 中文：从路径自身分类，不区分扩展名大小写；原生选择与写入均用此规则。
+/// English: Classify from the path's case-insensitive extension for native selection and writes.
+fn document_format(path: &Path) -> Option<DocumentFormat> {
+    let extension = path.extension()?.to_str()?;
+    DOCUMENT_FORMATS.into_iter().find(|format| {
+        format
+            .extensions
+            .iter()
+            .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+    })
+}
+
+/// 中文：校验选中文档是否属于三类支持格式。
+/// English: Check whether the selected document belongs to a supported family.
 fn is_supported_document_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "htm" | "html" | "md" | "markdown" | "txt" | "text" | "log"
-            )
-        })
+    document_format(path).is_some()
+}
+
+/// 中文：解析已规范化文档路径的目录，用于相对图片预览。
+/// English: Return the canonical document's parent for relative image previews.
+fn document_base_dir(path: &Path) -> String {
+    path.parent()
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -174,16 +213,17 @@ fn open_document_dialog(
     //       then per-format entries — users see everything openable at once and can narrow by format.
     //       **Filters are convenience only, never the security boundary**: the real whitelist check
     //       lives in `read_document`, so a hand-typed arbitrary filename is still rejected.
+    let extensions: Vec<&str> = DOCUMENT_FORMATS
+        .iter()
+        .flat_map(|format| format.extensions.iter().copied())
+        .collect();
     let selected = app
         .dialog()
         .file()
-        .add_filter(
-            "支持的文档",
-            &["htm", "html", "md", "markdown", "txt", "text", "log"],
-        )
-        .add_filter("HTML 文档", &["htm", "html"])
-        .add_filter("Markdown 文档", &["md", "markdown"])
-        .add_filter("纯文本", &["txt", "text", "log"])
+        .add_filter("支持的文档", &extensions)
+        .add_filter(HTML_FORMAT.label[0], HTML_FORMAT.extensions)
+        .add_filter(MARKDOWN_FORMAT.label[0], MARKDOWN_FORMAT.extensions)
+        .add_filter(TEXT_FORMAT.label[0], TEXT_FORMAT.extensions)
         .blocking_pick_file();
     let Some(selected) = selected else {
         return Ok(None);
@@ -204,24 +244,29 @@ fn save_document(
     write_authorized_document(Path::new(&path), &content, &state)
 }
 
+/// 中文：另存为只接受原生对话框选中的路径。原路径只用于判断格式，未命名文档默认 HTML。
+/// English: Save As accepts only the native dialog's target. The source path selects the family;
+/// an untitled document defaults to HTML.
 #[tauri::command]
 fn save_document_as(
     app: AppHandle,
     content: String,
     suggested_name: String,
+    source_path: Option<String>,
+    english: bool,
     state: State<'_, DocumentState>,
 ) -> Result<Option<SaveResult>, String> {
+    let format = match source_path {
+        Some(source_path) => {
+            document_format(Path::new(&source_path)).ok_or(UNSUPPORTED_DOCUMENT)?
+        }
+        None => HTML_FORMAT,
+    };
     let selected = app
         .dialog()
         .file()
         .set_file_name(&suggested_name)
-        .add_filter(
-            "支持的文档",
-            &["htm", "html", "md", "markdown", "txt", "text", "log"],
-        )
-        .add_filter("HTML 文档", &["htm", "html"])
-        .add_filter("Markdown 文档", &["md", "markdown"])
-        .add_filter("纯文本", &["txt", "text", "log"])
+        .add_filter(format.label[usize::from(english)], format.extensions)
         .blocking_save_file();
     let Some(selected) = selected else {
         return Ok(None);
@@ -229,7 +274,59 @@ fn save_document_as(
     let path = selected
         .as_path()
         .ok_or_else(|| "[file.unsupported_path] 当前版本不支持非本地文件路径。".to_string())?;
-    let path = ensure_document_extension(path);
+    save_selected_document(path, format, &content, &state).map(Some)
+}
+
+/// 中文：授权保存后的实际文件及预览目录。
+/// English: File and preview directory after an authorized save.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveResult {
+    path: String,
+    base_dir: String,
+}
+
+/// 中文：另存为目标格式不符时的稳定错误码，界面据此本地化提示。
+/// English: Stable error code for a mismatched Save As format, localized by the shell.
+const SAVE_FORMAT_MISMATCH: &str = "[file.format_mismatch]";
+
+/// 中文：补同格式默认扩展名或保留用户明确选择的同格式扩展名。跨格式在写入前失败。
+/// English: Fill in a same-family default or retain an explicit same-family extension. Reject a
+/// cross-format target before any write.
+fn save_as_path(path: &Path, format: DocumentFormat) -> Result<PathBuf, String> {
+    if path.extension().is_none() {
+        return Ok(path.with_extension(format.extensions[0]));
+    }
+    if document_format(path) == Some(format) {
+        Ok(path.to_path_buf())
+    } else {
+        Err(SAVE_FORMAT_MISMATCH.into())
+    }
+}
+
+/// 中文：写入已经由原生对话框选中的同格式路径，成功后加入本会话写权限。
+/// English: Write to a same-family target selected by the native dialog, then authorize it for this session.
+fn save_selected_document(
+    selected: &Path,
+    format: DocumentFormat,
+    content: &str,
+    state: &DocumentState,
+) -> Result<SaveResult, String> {
+    let path = save_as_path(selected, format)?;
+    // 中文：已存在的链接以实际落盘路径判定格式，防止同格式表象覆盖其他格式。
+    // English: Check the actual path for existing links so a same-family alias cannot overwrite another format.
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let actual = path
+                .canonicalize()
+                .map_err(|error| format!("[file.write_failed] 无法确认文件路径：{error}"))?;
+            if document_format(&actual) != Some(format) {
+                return Err(SAVE_FORMAT_MISMATCH.into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("[file.write_failed] 无法确认文件路径：{error}")),
+    }
 
     fs::write(&path, content)
         .map_err(|error| format!("[file.write_failed] 无法保存文件：{error}"))?;
@@ -241,34 +338,10 @@ fn save_document_as(
         .lock()
         .map_err(|_| "[file.state_failed] 文档权限状态不可用。".to_string())?
         .insert(canonical_path.clone());
-
-    Ok(Some(SaveResult {
+    Ok(SaveResult {
         path: canonical_path.to_string_lossy().into_owned(),
-    }))
-}
-
-#[derive(Serialize)]
-struct SaveResult {
-    path: String,
-}
-
-/// 中文：为另存为路径补全默认扩展名 `.html`（仅当路径**没有**受支持的扩展名时）。
-///
-/// 已支持三格式（ADR-0008）：`notes.md`、`log.txt` 会原样保留，不会被改成 `.html`——用户明确
-/// 输入的扩展名代表其格式意图，改写它属越权。只有缺扩展名或扩展名不受支持时才补 `html`
-/// （项目定位 HTML 优先）。
-/// English: Fill in the default `.html` extension for a save-as path, but **only** when the path has
-/// no supported extension.
-///
-/// All three formats are supported (ADR-0008): `notes.md` and `log.txt` are kept as given — the
-/// extension the user typed expresses their format intent, and rewriting it oversteps. `html` is
-/// appended only when the extension is missing or unsupported (this project is HTML-first).
-fn ensure_document_extension(path: &Path) -> PathBuf {
-    if is_supported_document_path(path) {
-        path.to_path_buf()
-    } else {
-        path.with_extension("html")
-    }
+        base_dir: document_base_dir(&canonical_path),
+    })
 }
 
 // ===== 资源树写操作（W-hrt-P17，ADR-0007）=====
@@ -905,15 +978,23 @@ fn load_drafts() -> Vec<DraftEntry> {
         return Vec::new();
     };
     let mut entries = serde_json::from_str::<Vec<DraftEntry>>(&text).unwrap_or_default();
-    entries.retain(|entry| is_valid_draft_id(&entry.id));
-    for entry in &mut entries {
-        entry.content =
-            fs::read_to_string(dir.join(format!("{}.html", entry.id))).unwrap_or_default();
-    }
-    // 中文：正文缺失的条目视为失效草稿，避免恢复出空 Tab。
-    // English: Entries whose body file is missing are invalid drafts and drop out, so no empty
-    //          tabs are ever restored.
-    entries.retain(|entry| !entry.content.is_empty());
+    entries.retain_mut(|entry| {
+        if !is_valid_draft_id(&entry.id) {
+            return false;
+        }
+        // 中文：缺正文视为失效。已存在的零字节文本草稿表示用户清空文件。
+        // English: A missing body is invalid. A zero-byte text draft records an intentional clear.
+        let Ok(content) = fs::read_to_string(dir.join(format!("{}.html", entry.id))) else {
+            return false;
+        };
+        let is_text = entry
+            .origin
+            .as_deref()
+            .and_then(|path| document_format(Path::new(path)))
+            .is_some_and(|format| format != HTML_FORMAT);
+        entry.content = content;
+        is_text || !entry.content.is_empty()
+    });
     entries
 }
 
@@ -1724,11 +1805,18 @@ fn copy_with_auto_rename(source: &Path, target_dir: &Path) -> Result<PathBuf, St
         SHFILEOPSTRUCTW,
     };
 
-    // 中文：pFrom 是源文件，pTo 是目标目录——两者都必须剥离 verbatim 前缀并双 NUL 终止。
-    // English: `pFrom` is the source file and `pTo` the destination directory — both must have the
-    //          verbatim prefix stripped and be double-NUL terminated.
+    // 中文：一对一复制给出完整目标文件名。只传目录会对目录本身触发重名处理。
+    // English: One-to-one copy requires a complete destination filename; a directory alone collides
+    //          with the directory itself.
+    let destination = target_dir.join(
+        source
+            .file_name()
+            .ok_or("[file.copy_failed] 源文件没有文件名。")?,
+    );
+    // 中文：Windows Shell 接收剥去 verbatim 前缀的双 NUL 路径列表。
+    // English: Windows Shell expects double-NUL path lists without verbatim prefixes.
     let source_shell = to_shell_path(source);
-    let target_shell = to_shell_path(target_dir);
+    let target_shell = to_shell_path(&destination);
     let mut from: Vec<u16> = source_shell.encode_utf16().collect();
     from.push(0);
     from.push(0);
@@ -1748,6 +1836,27 @@ fn copy_with_auto_rename(source: &Path, target_dir: &Path) -> Result<PathBuf, St
         | FOF_MULTIDESTFILES) as u16;
 
     let code = unsafe { SHFileOperationW(&mut operation) };
+    // 中文：重名映射是计数和指向记录数组的指针。先取实际路径，再释放 Shell 句柄。
+    // English: A rename mapping holds a count and a pointer to records. Read the path before
+    //          freeing the Shell handle.
+    let resolved = if operation.hNameMappings.is_null() {
+        Some(destination)
+    } else {
+        unsafe {
+            let handle = &*operation.hNameMappings.cast::<ShellNameMappings>();
+            let renamed = if code == 0
+                && operation.fAnyOperationsAborted == 0
+                && handle.count > 0
+                && !handle.entries.is_null()
+            {
+                widen_ptr_to_path((*handle.entries).psz_new)
+            } else {
+                None
+            };
+            let _ = SHFreeNameMappings(operation.hNameMappings);
+            renamed
+        }
+    };
     if code != 0 {
         return Err(format!(
             "[file.copy_failed] 无法复制图片（系统返回 {code}，0x{code:X}）。"
@@ -1756,45 +1865,18 @@ fn copy_with_auto_rename(source: &Path, target_dir: &Path) -> Result<PathBuf, St
     if operation.fAnyOperationsAborted != 0 {
         return Err("[file.copy_aborted] 复制被中止，图片未插入。".into());
     }
+    resolved
+        .filter(|path| path.is_file())
+        .ok_or_else(|| "[file.copy_failed] 复制后无法确认图片文件。".into())
+}
 
-    // 中文：读回系统给的最终名字——FOF_WANTMAPPINGHANDLE 让 hNameMappings 指向一个
-    //       「数量 + SHNAMEMAPPING 数组」的结构，每项含旧路径与新路径。必须 SHFreeNameMappings 释放。
-    //       这里只取第一项（一次只复制一个文件）。读取失败时退回"假设没重名"，稍后由存在性校验兜底。
-    // English: Read back the final name — `FOF_WANTMAPPINGHANDLE` makes `hNameMappings` point at a
-    //       "count + SHNAMEMAPPING array" structure whose entries hold the old and new paths. It must be
-    //       freed with `SHFreeNameMappings`. Only the first entry matters (one file per call). On a read
-    //       failure, fall back to "assume no rename"; the existence check below covers it.
-    let mut resolved = target_dir.join(
-        source
-            .file_name()
-            .ok_or_else(|| "[file.copy_failed] 源文件没有文件名。".to_string())?,
-    );
-    if !operation.hNameMappings.is_null() {
-        // 中文：结构布局见 SHNAMEMAPPING 文档：UINT 数量 + 定长字符串指针数组的形式因平台而异，
-        //       故用官方结构体读取而不是手算偏移。
-        // English: See the SHNAMEMAPPING docs for the layout — the "UINT count + pointer array" shape
-        //          varies by platform, so read it through the official structures rather than hand-rolled
-        //          offsets.
-        unsafe {
-            let mappings = operation.hNameMappings as *const u32;
-            let count = *mappings;
-            if count > 0 {
-                // 中文：紧随其后的是 SHNAMEMAPPINGW 数组（含 pszOld/pOszNew 两个宽字符指针）。
-                // English: The `SHNAMEMAPPINGW` array follows (with pszOld/pOszNew wide-char pointers).
-                let entries = operation.hNameMappings.add(std::mem::size_of::<u32>())
-                    as *const SHNAMEMAPPINGW;
-                let first = &*entries;
-                if !first.psz_new.is_null() {
-                    let new_path = widen_ptr_to_path(first.psz_new);
-                    if let Some(path) = new_path {
-                        resolved = path;
-                    }
-                }
-                let _ = SHFreeNameMappings(operation.hNameMappings);
-            }
-        }
-    }
-    Ok(resolved)
+/// 中文：Windows Shell 返回的 HANDLETOMAPPINGS，C 布局由目标架构对齐。
+/// English: Shell HANDLETOMAPPINGS layout, aligned by the target C ABI.
+#[cfg(windows)]
+#[repr(C)]
+struct ShellNameMappings {
+    count: u32,
+    entries: *const SHNAMEMAPPINGW,
 }
 
 /// 中文：`SHNAMEMAPPINGW` 的最小镜像定义（仅本文件需要读它的两个指针，不引入额外 feature）。
@@ -2008,6 +2090,30 @@ mod tests {
         directory
     }
 
+    /// 中文：真实 Shell 复制在 assets 内返回原名及重名后的新名，两份内容均保留。
+    /// English: Real Shell copy returns the original and collision-resolved names in assets, preserving both files.
+    #[cfg(windows)]
+    #[test]
+    fn 插图复制与重名都返回资产目录内的实际文件() {
+        let directory = create_test_directory();
+        let assets = directory.join("assets");
+        let second_dir = directory.join("second");
+        fs::create_dir(&assets).unwrap();
+        fs::create_dir(&second_dir).unwrap();
+        let source = directory.join("fixture.bmp");
+        let second = second_dir.join("fixture.bmp");
+        fs::write(&source, "first fixture").unwrap();
+        fs::write(&second, "second fixture").unwrap();
+        let first_copy = copy_with_auto_rename(&source, &assets).unwrap();
+        let second_copy = copy_with_auto_rename(&second, &assets).unwrap();
+        assert_eq!(first_copy, assets.join("fixture.bmp"));
+        assert_eq!(second_copy.parent(), Some(assets.as_path()));
+        assert_ne!(first_copy, second_copy);
+        assert_eq!(fs::read_to_string(first_copy).unwrap(), "first fixture");
+        assert_eq!(fs::read_to_string(second_copy).unwrap(), "second fixture");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn 接受三格式扩展名且忽略大小写() {
         // 中文：ADR-0008 起支持 HTML / Markdown / 纯文本，且必须忽略大小写。
@@ -2031,29 +2137,51 @@ mod tests {
         assert!(!is_supported_document_path(Path::new("没有扩展名")));
     }
 
+    /// 中文：省略扩展名时补同格式扩展名，明确的同族扩展名保留大小写。
+    /// English: Default to the current family; preserve an explicit same-family extension and its casing.
     #[test]
-    fn 另存为仅在没有受支持扩展名时补充_html() {
+    fn 另存为只补齐或保留同格式扩展名() {
+        for (name, format, expected) in [
+            ("新建文档", HTML_FORMAT, "新建文档.html"),
+            ("已有扩展.HTM", HTML_FORMAT, "已有扩展.HTM"),
+            ("notes.md", MARKDOWN_FORMAT, "notes.md"),
+            ("notes.MARKDOWN", MARKDOWN_FORMAT, "notes.MARKDOWN"),
+            ("readme.txt", TEXT_FORMAT, "readme.txt"),
+            ("notes", MARKDOWN_FORMAT, "notes.md"),
+            ("readme", TEXT_FORMAT, "readme.txt"),
+            ("activity.LOG", TEXT_FORMAT, "activity.LOG"),
+        ] {
+            assert_eq!(
+                save_as_path(Path::new(name), format).unwrap(),
+                PathBuf::from(expected)
+            );
+        }
+    }
+
+    /// 中文：跨格式和不支持的扩展名均在写入前拒绝，已有文件保持原样。
+    /// English: Reject cross-format and unsupported extensions before writing; preserve existing files.
+    #[test]
+    fn 另存为拒绝跨格式覆盖和新建() {
+        let directory = create_test_directory();
+        let markdown = directory.join("existing.md");
+        let unexpected = directory.join("wrong.doc");
+        let state = test_state();
+        fs::write(&markdown, "original").unwrap();
+        for path in [&markdown, &unexpected] {
+            let result = save_selected_document(path, HTML_FORMAT, "replacement", &state);
+            assert_eq!(result.err().as_deref(), Some(SAVE_FORMAT_MISMATCH));
+        }
+        assert_eq!(fs::read_to_string(&markdown).unwrap(), "original");
+        assert!(!unexpected.exists());
+        assert!(state.writable_paths.lock().unwrap().is_empty());
+        let saved =
+            save_selected_document(&markdown, MARKDOWN_FORMAT, "\u{feff}# one\r\ntwo", &state)
+                .unwrap();
         assert_eq!(
-            ensure_document_extension(Path::new("新建文档")),
-            PathBuf::from("新建文档.html")
+            fs::read_to_string(&saved.path).unwrap(),
+            "\u{feff}# one\r\ntwo"
         );
-        assert_eq!(
-            ensure_document_extension(Path::new("已有扩展.HTM")),
-            PathBuf::from("已有扩展.HTM")
-        );
-        // 中文：多格式之后，用户明确写出的 .md / .txt 必须原样保留——改写成 .html 属越权
-        //       （旧实现会把 notes.md 改成 notes.html，那是单格式时代的遗留缺陷）。
-        // English: With several formats, an explicitly typed .md / .txt must stay as given — rewriting
-        //          it to .html oversteps (the old implementation turned notes.md into notes.html, a
-        //          leftover defect from the single-format era).
-        assert_eq!(
-            ensure_document_extension(Path::new("notes.md")),
-            PathBuf::from("notes.md")
-        );
-        assert_eq!(
-            ensure_document_extension(Path::new("readme.txt")),
-            PathBuf::from("readme.txt")
-        );
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

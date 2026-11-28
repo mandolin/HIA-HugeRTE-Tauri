@@ -76,7 +76,6 @@ const EN: Record<string, string> = {
   "搜索": "Search",
   "在所有打开的文档中查找…": "Search all open documents…",
   "在所有打开的文档中查找": "Search all open documents",
-  "输入关键字，在所有打开的文档中查找": "Type a keyword to search all open documents",
   "{hits}+ 行": "{hits}+ lines",
   "{hits} 行": "{hits} lines",
   "已定位第 {line} 行命中（源码行号）": "Jumped to the match on source line {line}",
@@ -136,10 +135,10 @@ const EN: Record<string, string> = {
   "新建": "New",
   "新建文档 (Ctrl+N)": "New document (Ctrl+N)",
   "打开": "Open",
-  "打开 HTML 文件 (Ctrl+O)": "Open an HTML file (Ctrl+O)",
+  "打开文档 (Ctrl+O)": "Open a document (Ctrl+O)",
   "保存当前文档 (Ctrl+S)": "Save the current document (Ctrl+S)",
   "另存为": "Save as",
-  "另存为 HTML 文件": "Save as an HTML file",
+  "另存为当前格式": "Save a copy in the current format",
   "历史": "History",
   "最近打开的文件": "Recently opened files",
   "目录树": "File tree",
@@ -241,7 +240,26 @@ const EN: Record<string, string> = {
   "打开下载页失败：{error}": "Failed to open the download page: {error}",
   // 状态消息（编辑/保存/打开/关闭）
   "已打开": "Opened",
-  "Markdown 与纯文本文档的编辑通道尚未启用。当前版本打开它们会破坏原文，故已拒绝打开。": "Editing Markdown and plain-text documents is not enabled yet. Opening them in this version would damage the file, so the open was refused.",
+  "释放以打开文档": "Drop to open documents",
+  "纯文本": "Plain text",
+  "纯文本编辑区": "Plain-text editor",
+  "Markdown 原文": "Markdown source",
+  "Markdown 预览 · 只读": "Markdown preview · Read only",
+  "调整预览宽度": "Resize Markdown preview",
+  "查看预览": "View preview",
+  "返回编辑": "Back to editing",
+  "隐藏预览": "Hide preview",
+  "显示预览": "Show preview",
+  "文档为空": "Document is empty",
+  "预览中无法打开链接": "Links cannot be opened in the preview",
+  "图片不可用": "Image unavailable",
+  "图片不可用 · {alt}": "Image unavailable · {alt}",
+  "当前格式暂不支持大纲。": "Outline is unavailable for this format.",
+  "当前格式暂不支持搜索。": "Search is unavailable for this format.",
+  "输入关键字，在所有打开的 HTML 文档中查找": "Enter a keyword to search open HTML documents",
+  "当前格式已在纯文本编辑区中打开。": "The full source is already open in the plain-text editor.",
+  "当前格式暂不支持此编辑命令。": "This editing command is unavailable for the current format.",
+  "另存为仅支持与当前文档格式相同的扩展名。": "Save As requires a filename extension for the current document format.",
   // 中文：资源树管理操作（W-hrt-P17）。「回收站」一律译作 Recycle Bin —— Windows 系统术语，
   //       用户能在自己的系统里直接对上。
   // English: Explorer management operations (W-hrt-P17). "回收站" is always "Recycle Bin" — the Windows
@@ -257,6 +275,8 @@ const EN: Record<string, string> = {
   "新建文本文档": "New text document",
   "重命名": "Rename",
   "删除（移入回收站）": "Delete (move to Recycle Bin)",
+  "删除到回收站？": "Move to the Recycle Bin?",
+  "移入回收站": "Move to Recycle Bin",
   "{label}（正被打开，请先关闭标签）": "{label} (currently open — close its tab first)",
   "已新建文件夹 {name}": "Folder created: {name}",
   "已新建文档 {name}": "Document created: {name}",
@@ -298,7 +318,6 @@ const EN: Record<string, string> = {
   "{untitled} 份未命名文档": "{untitled} untitled document(s)",
   " 等": " and more",
   // 拖放
-  "释放以打开 HTML 文件": "Drop to open the HTML file"
 };
 
 /** @lang zh-CN 当前界面语言（模块级缓存；切换经 setLanguage 写入并持久化）。 / @lang en The current UI language (module-level cache; switching goes through setLanguage, which persists). */

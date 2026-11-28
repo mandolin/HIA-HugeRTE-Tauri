@@ -19,11 +19,12 @@ import "hugerte/plugins/table";
 import "hugerte/themes/silver";
 import "hugerte/skins/content/default/content";
 import "hugerte/skins/ui/oxide/skin";
-import { buildDiscardConfirmMessage, createNewDocument, documentFromPayload, ensureHtmlExtension, getDocumentLabel, splitDocumentParts, type DocumentPayload, type DocumentState } from "./document";
+import { buildDiscardConfirmMessage, createNewDocument, documentFromContent, documentFromPayload, editorFormat, ensureHtmlExtension, getDocumentLabel, splitDocumentParts, type DocumentPayload, type DocumentState } from "./document";
+import { PlainTextView } from "./ui/plain-text-view";
 // 中文：格式判定走单一事实源（W-hrt-P21）。当前仅用于打开闸门；编辑器分流接线后承担主判定。
 // English: Format detection goes through the single source of truth (W-hrt-P21). Today it only feeds
 //          the open gate; once editor routing lands it carries the main decision.
-import { getDocumentFormat, usesRichTextEditor } from "./document-format";
+import { usesRichTextEditor } from "./document-format";
 // 中文：资源树管理 UI 的纯函数与常量（W-hrt-P17）。交互函数留在本文件（需要外壳状态），
 //       可测的逻辑（菜单项构造、行内命名输入、已打开拦截）集中在该模块。
 // English: Pure functions and constants for the explorer management UI (W-hrt-P17). Interactive
@@ -103,6 +104,7 @@ app.innerHTML = `
         </aside>
         <div id="explorer-resizer" class="explorer__resizer" role="separator" aria-orientation="vertical" aria-label="调整资源管理器宽度" title="拖动调整资源管理器宽度（聚焦后可用左右方向键微调）" tabindex="0" hidden></div>
         <div id="editor-pane" class="editor-pane"><textarea id="hugerte-editor" aria-label="HTML 文档编辑器"></textarea></div>
+        <section id="plain-text-pane" class="plain-text" hidden></section>
         <!-- 中文：源码视图（W-hrt-P14 F1，评审 #4/#5 定案）：并排双栏（右置源码栏 + 可拖分隔条 +
              同步滚动设置项）与整区切换共用同一面板——整区时编辑窗格隐藏、源码栏吃满剩余宽度；
              第三形态（模态对话框）沿用 HugeRTE code 插件，不在此结构内。 -->
@@ -119,7 +121,7 @@ app.innerHTML = `
           <textarea id="source-editor" class="source-editor" spellcheck="false" aria-label="HTML 源码编辑区"></textarea>
         </div>
       </div>
-      <div id="drop-indicator" class="drop-indicator" aria-hidden="true">释放以打开 HTML 文件</div>
+      <div id="drop-indicator" class="drop-indicator" aria-hidden="true">释放以打开文档</div>
     </section>
     <!-- 中文：草稿恢复提示条（W-hrt-P14 F7 稿 4，定案⑥：非模态，可忽略继续）。启动时若存在
          上次会话的未保存草稿，在此提示「恢复为 Tab / 全部丢弃」——不静默合并进已打开文件。 -->
@@ -142,6 +144,7 @@ app.innerHTML = `
       <span id="status-save" class="statusbar__item">已保存</span>
       <span id="status-count" class="statusbar__item">字符 0 · 词 0</span>
       <span id="status-cursor" class="statusbar__item">行 1 · 列 1</span>
+      <span id="status-format" class="statusbar__item statusbar__item--end" hidden></span>
       <span class="statusbar__item statusbar__item--end">UTF-8</span>
     </footer>
     <div id="confirm-scrim" class="confirm-scrim" role="presentation">
@@ -169,6 +172,8 @@ const tabbar = requiredElement<HTMLDivElement>("#tabbar");
 const statusbarSave = requiredElement<HTMLSpanElement>("#status-save");
 const statusbarCount = requiredElement<HTMLSpanElement>("#status-count");
 const statusbarCursor = requiredElement<HTMLSpanElement>("#status-cursor");
+/** @lang zh-CN 文本通道格式标识，位于编码之前。 / @lang en Text-channel format label, just before the encoding. */
+const statusbarFormat = requiredElement<HTMLSpanElement>("#status-format");
 /** @lang zh-CN 草稿恢复提示条（W-hrt-P14 F7）：文案 + 恢复/丢弃按钮。 / @lang en The draft-recovery banner (W-hrt-P14 F7): copy plus restore/discard buttons. */
 const draftBanner = requiredElement<HTMLDivElement>("#draft-banner");
 const draftBannerText = requiredElement<HTMLSpanElement>("#draft-banner-text");
@@ -199,7 +204,16 @@ const settingsButton = requiredElement<HTMLButtonElement>("#settings-button");
 const menubarElement = requiredElement<HTMLElement>("#menubar");
 const toolbarElement = requiredElement<HTMLElement>("#toolbar");
 const workbench = requiredElement<HTMLElement>("#workbench");
+/** @lang zh-CN 纯文本面板供应原文、状态与受限图片预览。 / @lang en Text surface wired to raw source, status and scoped images. */
+const plainText = new PlainTextView(
+  requiredElement<HTMLElement>("#plain-text-pane"),
+  applyPlainTextEdit,
+  (count, cursor) => { statusbarCount.textContent = count; statusbarCursor.textContent = cursor; },
+  (baseDir, relativePath) => invoke<string | null>("resolve_document_asset", { baseDir, relativePath })
+);
 const confirmScrim = requiredElement<HTMLDivElement>("#confirm-scrim");
+/** @lang zh-CN 确认模态的无障碍标题，由调用场景提供文案。 / @lang en Accessible confirmation title, set for the calling action. */
+const confirmTitle = requiredElement<HTMLHeadingElement>("#confirm-title");
 const confirmMessage = requiredElement<HTMLParagraphElement>("#confirm-message");
 const confirmCancelButton = requiredElement<HTMLButtonElement>("#confirm-cancel");
 const confirmDiscardButton = requiredElement<HTMLButtonElement>("#confirm-discard");
@@ -211,11 +225,15 @@ let isReplacingContent = false;
 /** @lang zh-CN 当前活动标签页的文档状态（只读视图；变更走 replaceActiveDocument 等。） / @lang en The active tab's document state (read-only view; mutations go through replaceActiveDocument etc.). */
 function state(): DocumentState { return tabs[activeIndex].document; }
 
+/** @lang zh-CN 活动标签是否接收 HugeRTE 操作。 / @lang en Whether the active tab receives HugeRTE operations. */
+function activeUsesRichText(): boolean { return usesRichTextEditor(editorFormat(state().path)); }
+
 function replaceActiveDocument(next: DocumentState): void {
   tabs = tabs.map((tab, index) => (index === activeIndex ? { ...tab, document: next } : tab));
 }
 
-interface SaveResult { path: string; }
+/** @lang zh-CN 原生另存结果含路径与新的预览基目录。 / @lang en Native Save As returns both the path and the new preview base directory. */
+interface SaveResult { path: string; baseDir: string; }
 
 function requiredElement<T extends Element>(selector: string): T {
   const element = document.querySelector<T>(selector);
@@ -414,6 +432,13 @@ function setMenubarMode(mode: MenubarMode): void {
  * (otherwise `Ctrl+S` opens the browser's save-page dialog).
  */
 function handleAppShortcut(event: KeyboardEvent): void {
+  // 中文：纯文本已显示整篇源码，保留视图及其焦点。
+  // English: Plain text already shows the complete source; keep its view and focus.
+  if (event.key === "F1" && !activeUsesRichText() && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+    event.preventDefault();
+    setStatus(t("当前格式已在纯文本编辑区中打开。"));
+    return;
+  }
   // 中文：组合键必须恰好是 Ctrl（macOS 为 Cmd）且无 Alt/Shift，避免误吞用户输入。
   // English: The chord must be exactly Ctrl (Cmd on macOS) with no Alt/Shift, so ordinary typing is
   //          never swallowed.
@@ -526,8 +551,10 @@ function buildAppMenus(): AppMenu[] {
         // English: Source view entries (W-hrt-P14 F1) — the active form carries a ✓ prefix; clicking
         //          the active form again returns to the modal (visual) form. The third form (source
         //          dialog) remains under "Format → Source code".
-        { label: sourceViewMode === "split" ? `✓ ${t("源码并排双栏")}` : t("源码并排双栏"), action: () => void setSourceViewMode(sourceViewMode === "split" ? "modal" : "split") },
-        { label: sourceViewMode === "full" ? `✓ ${t("源码整区切换")}` : t("源码整区切换"), action: () => void setSourceViewMode(sourceViewMode === "full" ? "modal" : "full") },
+        ...(activeUsesRichText() ? [
+          { label: sourceViewMode === "split" ? `✓ ${t("源码并排双栏")}` : t("源码并排双栏"), action: () => void setSourceViewMode(sourceViewMode === "split" ? "modal" : "split") },
+          { label: sourceViewMode === "full" ? `✓ ${t("源码整区切换")}` : t("源码整区切换"), action: () => void setSourceViewMode(sourceViewMode === "full" ? "modal" : "full") }
+        ] : []),
         { separator: true, label: "", action: () => undefined },
         { label: t("编辑字号…"), action: () => void toggleSettingsPanel() },
         { separator: true, label: "", action: () => undefined },
@@ -551,7 +578,7 @@ function buildAppMenus(): AppMenu[] {
         { label: t("下划线"), action: () => execEditorCommand("Underline") },
         { separator: true, label: "", action: () => undefined },
         { label: t("清除格式"), action: () => execEditorCommand("RemoveFormat") },
-        { label: t("源代码"), action: () => execEditorCommand("mceCodeEditor") }
+        ...(activeUsesRichText() ? [{ label: t("源代码"), action: () => execEditorCommand("mceCodeEditor") }] : [])
       ]
     },
     {
@@ -737,8 +764,13 @@ function openCompactMenu(anchor: HTMLElement): void {
   wireAppMenuPanel(panel, anchor, {});
 }
 
-/** @lang zh-CN 执行编辑器命令（菜单转发的统一入口；编辑器未就绪时静默忽略）。 / @lang en Run an editor command (single funnel for menu forwarding; silently ignored when the editor is not ready). */
+/** @lang zh-CN 菜单命令只发送到活动通道；纯文本使用原生撤销、重做。 / @lang en Route menu commands to the active surface; plain text uses native undo and redo. */
 function execEditorCommand(command: string): void {
+  if (!activeUsesRichText()) {
+    if (command === "Undo" || command === "Redo") plainText.editHistory(command === "Undo" ? "undo" : "redo");
+    else setStatus(t("当前格式暂不支持此编辑命令。"));
+    return;
+  }
   editor?.execCommand(command);
 }
 
@@ -794,9 +826,9 @@ function renderAppToolbar(): void {
   /** @lang zh-CN 工具栏按钮定义（图标 + 文字 + 点击行为）。 / @lang en Toolbar button definition (icon + label + click handler). */
   const buttons: Array<{ icon: Parameters<typeof createIcon>[0]; label: string; title: string; onClick: () => void; pressed?: boolean }> = [
     { icon: "file-plus", label: t("新建"), title: t("新建文档 (Ctrl+N)"), onClick: () => void createDocument() },
-    { icon: "folder-open", label: t("打开"), title: t("打开 HTML 文件 (Ctrl+O)"), onClick: () => void openWithDialog() },
+    { icon: "folder-open", label: t("打开"), title: t("打开文档 (Ctrl+O)"), onClick: () => void openWithDialog() },
     { icon: "device-floppy", label: t("保存"), title: t("保存当前文档 (Ctrl+S)"), onClick: () => void saveDocument(false) },
-    { icon: "file-download", label: t("另存为"), title: t("另存为 HTML 文件"), onClick: () => void saveDocument(true) },
+    { icon: "file-download", label: t("另存为"), title: t("另存为当前格式"), onClick: () => void saveDocument(true) },
     { icon: "history", label: t("历史"), title: t("最近打开的文件"), onClick: () => void toggleHistoryMenu() },
     { icon: "layout-sidebar-left-collapse", label: t("目录树"), title: t("显示/隐藏目录树"), onClick: () => toggleExplorerFromMenu(), pressed: !explorerHiddenByUser }
   ];
@@ -852,6 +884,9 @@ function refreshDocumentHeader(): void {
   // English: The status bar's save state follows the active tab's dirty flag (W-hrt-P14 F4).
   statusbarSave.textContent = state().dirty ? t("● 未保存") : t("已保存");
   statusbarSave.classList.toggle("statusbar__save--dirty", state().dirty);
+  const format = editorFormat(state().path);
+  statusbarFormat.hidden = usesRichTextEditor(format);
+  statusbarFormat.textContent = format === "markdown" ? "Markdown" : t("纯文本");
   renderTabStrip();
 }
 
@@ -937,11 +972,7 @@ function renderTabStrip(): void {
   //       button only when it genuinely overflows. Measurement must happen after insertion into the
   //       DOM or the real widths are unavailable (the same lesson as the tree menu).
   tabbar.textContent = "";
-  const collapsed = new Set<number>(planCollapsedTabIndexes());
-  const overflowing = collapsed.size > 0;
-  const isCollapsed = (index: number): boolean => collapsed.has(index);
   tabs.forEach((tab, index) => {
-    if (isCollapsed(index)) return;
     const chip = document.createElement("div");
     chip.className = `tab${index === activeIndex ? " tab--active" : ""}${tab.pinned ? " tab--pinned" : ""}`;
     chip.setAttribute("role", "tab");
@@ -1022,14 +1053,19 @@ function renderTabStrip(): void {
     chip.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void switchToTab(index); } });
     tabbar.appendChild(chip);
   });
-  if (overflowing) {
+  // 中文：实测已挂载的标签，再移除折叠项；不能在清空 DOM 后立即测量。
+  // English: Measure the mounted chips before removing collapsed ones; an empty strip cannot be measured.
+  const collapsed = planCollapsedTabIndexes();
+  if (collapsed.length > 0) {
+    const chips = Array.from(tabbar.children);
+    collapsed.forEach((index) => chips[index].remove());
     const more = document.createElement("button");
     more.type = "button";
     more.className = "tabbar__overflow";
     // 中文：计数 = 被折叠的 Tab 数（此前误用总数，5 个 Tab 折 3 个却显示「(5)」，加重了误解）。
     // English: The count is the number of collapsed tabs (it previously showed the total — collapsing
     //       3 of 5 while displaying "(5)" made the confusion worse).
-    more.textContent = tf("▾ 更多标签（{count}）", { count: collapsed.size });
+    more.textContent = tf("▾ 更多标签（{count}）", { count: collapsed.length });
     more.addEventListener("click", () => {
       // 中文：溢出菜单 = 依次列出被收纳的 Tab（collapsed 集合按原始顺序），点击即切换。
       // English: The overflow menu lists collapsed tabs in order (the collapsed set, in original
@@ -1102,6 +1138,7 @@ function planCollapsedTabIndexes(): number[] {
   const probe = document.createElement("button");
   probe.type = "button";
   probe.className = "tabbar__overflow";
+  probe.textContent = tf("▾ 更多标签（{count}）", { count: chips.length });
   probe.style.visibility = "hidden";
   tabbar.appendChild(probe);
   const buttonWidth = probe.getBoundingClientRect().width + gap;
@@ -1116,7 +1153,9 @@ function planCollapsedTabIndexes(): number[] {
   return planTabOverflow(widths, activeIndex, pinned, availableBase - buttonWidth, gap);
 }
 
+/** @lang zh-CN 从活动通道取得完整可保存的原文。 / @lang en Read the complete savable source from the active channel. */
 function readEditorContent(): string {
+  if (!activeUsesRichText()) return plainText.content;
   // 中文：编辑器未就绪（初始化前）时 textarea 持有原始完整文本，直接返回。
   // English: Before the editor is ready, the textarea holds the raw full text — return it as is.
   if (!editor) return editorTarget.value;
@@ -1128,6 +1167,14 @@ function readEditorContent(): string {
   //       full document via the prefix/suffix invariant so saving/snapshots/the source view always
   //       observe the whole page (doctype/head no longer lost).
   return state().documentPrefix + editor.getContent() + state().documentSuffix;
+}
+
+/** @lang zh-CN 文本输入同步更新活动文档及草稿，内容始终为原文表示。 / @lang en Sync text edits into the active document and drafts using the raw representation. */
+function applyPlainTextEdit(content: string): void {
+  replaceActiveDocument({ ...state(), content, dirty: true });
+  refreshDocumentHeader();
+  scheduleDraftWrite();
+  setStatus(t("已修改，尚未保存"));
 }
 
 const ASSET_URL_SCHEME = /^(https?:|data:|asset:|blob:)/i;
@@ -1184,10 +1231,20 @@ function restoreOriginalAssets(): void {
 }
 
 /**
- * 中文：将文档状态应用到编辑器。注入前先把相对资源引用在内存中改写为 data URI，
- * 使 WebView 能显示被打开 HTML 文件所在目录的本地图片。
+ * @lang zh-CN 按格式装入相应编辑器；只有 HTML 需要拆分结构与显示资源转换。
+ * @lang en Load the matching editing surface. Only HTML uses body wrappers and display-asset rewriting.
  */
 async function applyDocumentToEditor(documentState: DocumentState): Promise<void> {
+  const format = editorFormat(documentState.path);
+  workbench.dataset.documentFormat = format;
+  applySourceViewLayout();
+  if (!usesRichTextEditor(format)) {
+    plainText.show(format, documentState.content, documentState.baseDir);
+    refreshOutlineIfVisible();
+    refreshSearchIfVisible();
+    return;
+  }
+  plainText.hide();
   if (!editor) {
     editorTarget.value = documentState.content;
     return;
@@ -1222,6 +1279,7 @@ function applyEditorFontSize(): void {
   //          panel has never opened, fall back to the persisted value.
   const selectedSize = fontSize?.value ?? localStorage.getItem("hia-hugerte.editor-font-size") ?? "16px";
   localStorage.setItem("hia-hugerte.editor-font-size", selectedSize);
+  plainText.setFontSize(selectedSize);
   editor?.getBody().style.setProperty("font-size", selectedSize);
 }
 
@@ -1244,7 +1302,7 @@ const CURSOR_LINE_ELEMENTS = new Set(["P", "H1", "H2", "H3", "H4", "H5", "H6", "
  * from the F1 source view's HTML-source line numbers.
  */
 function updateStatusCursor(): void {
-  if (!editor) return;
+  if (!editor || !activeUsesRichText()) return;
   const body = editor.getBody();
   const selectionRange = editor.selection.getRng();
   if (!body || !selectionRange) return;
@@ -1338,7 +1396,7 @@ function buildEditorInitOptions(): Parameters<typeof hugerte.init>[0] {
     content_style: HUGERTE_COMPATIBILITY_CONTENT_STYLE,
     setup(instance) {
       instance.on("Change Input Undo Redo", () => {
-        if (isReplacingContent) return;
+        if (isReplacingContent || !activeUsesRichText()) return;
         // 中文：编辑事件只作用于活动 Tab；编辑器只承载 body，故按前缀/后缀不变量重组完整文档
         //       后写回快照（缺陷修复 2026-11-17，ADR-0006——此前直接存 getContent() 的 body 片段，
         //       保存会丢失 doctype/head）。
@@ -1405,6 +1463,7 @@ async function createEditorInstance(): Promise<Editor> {
   //       wordCountUpdate event carries words/characters; semantics: each CJK character counts as
   //       one word, and the character count includes spaces.
   editor.on("wordCountUpdate", (event: { wordCount: { words: number; characters: number } }) => {
+    if (!activeUsesRichText()) return;
     statusbarCount.textContent = tf("字符 {chars} · 词 {words}", { chars: event.wordCount.characters, words: event.wordCount.words });
   });
   // 中文：光标行列接入状态栏（W-hrt-P14 F4）——NodeChange 覆盖选区/节点变化，keyup/click 覆盖
@@ -1441,15 +1500,19 @@ function closeSettingsPanelIfOpen(): void {
  */
 async function rebuildEditorForLanguage(): Promise<void> {
   if (!editor) return;
+  const tabId = tabs[activeIndex].id;
+  const rich = activeUsesRichText();
   /** 中文：显式类型标注——`editor` 是 `Editor | null`，直接赋值会让后续收窄成 never。 / English: Explicit type — `editor` is `Editor | null`; a bare copy would narrow to never below. */
   const previousEditor: Editor = editor;
   // 中文：先把最新内容与视图位置取出来——重建会丢弃旧实例的一切运行时状态。
   // English: Capture the latest content and view state first — the rebuild discards every runtime
   //          aspect of the old instance.
-  const content = readEditorContent();
+  const content = rich ? readEditorContent() : null;
   let caretBookmark: unknown = null;
-  try { caretBookmark = previousEditor.selection.getBookmark(2, true); } catch { caretBookmark = null; }
-  const scrollTop = previousEditor.getDoc()?.scrollingElement?.scrollTop ?? 0;
+  if (rich) {
+    try { caretBookmark = previousEditor.selection.getBookmark(2, true); } catch { caretBookmark = null; }
+  }
+  const scrollTop = rich ? previousEditor.getDoc()?.scrollingElement?.scrollTop ?? 0 : 0;
   // 中文：移除旧实例（同时摘掉其 DOM 与事件），再按当前语言重建。
   // English: Remove the old instance (its DOM and events go with it), then recreate for the current
   //       language.
@@ -1460,20 +1523,20 @@ async function rebuildEditorForLanguage(): Promise<void> {
     return;
   }
   editor = null;
-  replaceActiveDocument({ ...state(), content });
+  if (content !== null) replaceActiveDocument({ ...state(), content });
   try {
     // 中文：重建结果取局部变量——模块级 `editor` 在 `await` 后会被 TS 判为 null（收窄）。
     // English: Keep the rebuilt instance in a local — the module-level `editor` is narrowed to null
     //          across the `await`.
     const rebuilt: Editor = await createEditorInstance();
-    await applyDocumentToEditor(state());
+    if (activeUsesRichText()) await applyDocumentToEditor(state());
     // 中文：恢复光标与滚动——重建后用户视点不应跳回文档开头。
     // English: Restore caret and scroll — the user's viewpoint must not jump back to the top.
-    if (caretBookmark) {
+    if (caretBookmark && tabs[activeIndex].id === tabId) {
       try { rebuilt.selection.moveToBookmark(caretBookmark as never); } catch { /* 书签失效时保持默认位置 */ }
     }
     const scrollingElement = rebuilt.getDoc()?.scrollingElement;
-    if (scrollingElement) scrollingElement.scrollTop = scrollTop;
+    if (scrollingElement && rich && tabs[activeIndex].id === tabId) scrollingElement.scrollTop = scrollTop;
     applyEditorFontSize();
   } catch (error) {
     setStatus(tf("编辑器语言切换失败：{error}", { error: formatError(error) }));
@@ -1669,27 +1732,6 @@ function confirmDiscardChanges(): Promise<boolean> {
  * "replace current" semantics became "open in a new tab".
  */
 async function openPayload(payload: DocumentPayload): Promise<void> {
-  // 中文：**格式闸门（2026-11-25，必须保留直到纯文本通道接线）**。
-  //       原生层已按 ADR-0008 放行 .md/.markdown/.txt/.text/.log 的读写，但前端目前**只有 HugeRTE
-  //       一条编辑通道**：它会按 HTML 解析正文，保存时重新序列化。Markdown 与纯文本没有 <body>，
-  //       `splitDocumentParts` 会把整篇当 body 交给 HugeRTE，于是 `# 标题`、`**粗体**`、缩进、
-  //       行尾空格都会被 HTML 化——**打开再保存即破坏原文**。
-  //       因此在这些格式有了自己的纯文本通道之前，这里必须明确拒绝并说明原因，绝不"先打开看看"。
-  //       Rust 白名单放宽是给后续接线做准备，前端闸门才是当前用户可见的真实边界。
-  // English: **Format gate (2026-11-25; must stay until the plain-text channel is wired).**
-  //       The native layer already accepts .md/.markdown/.txt/.text/.log per ADR-0008, but the frontend
-  //       has **only the HugeRTE channel**: it parses the body as HTML and re-serialises on save.
-  //       Markdown and plain text have no <body>, so `splitDocumentParts` hands the whole file to
-  //       HugeRTE, and headings, emphasis, indentation and trailing spaces all get HTML-ised —
-  //       **opening then saving destroys the original**. Until these formats have their own plain-text
-  //       channel, refuse explicitly and say why; never "just open it to have a look".
-  //       The widened native whitelist prepares the wiring; this gate is the real user-visible
-  //       boundary today.
-  if (payload.path && !usesRichTextEditor(getDocumentFormat(payload.path) ?? "html")) {
-    setStatus(t("Markdown 与纯文本文档的编辑通道尚未启用。当前版本打开它们会破坏原文，故已拒绝打开。"));
-    return;
-  }
-
   // 中文：快照前先落盘源码编辑（与 switchToTab 同款闸口）。
   // English: Flush source edits before the snapshot (same gate as switchToTab).
   await flushSourceEdits();
@@ -2348,20 +2390,21 @@ async function toggleSettingsPanel(): Promise<void> {
   }
 }
 
-/** @lang zh-CN 专用确认：清空历史（复用模态壳，文案与确认按钮文案按清空场景临时替换并复原）。 / @lang en Dedicated confirm: clear history (reuses the modal shell; swaps and restores the confirm-button copy for the clear scenario). */
+/** @lang zh-CN 清空历史时复用确认模态，并提供清空操作的文案。 / @lang en Reuse the confirmation dialog with copy for the clear-history action. */
 function confirmClearHistory(): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const originalText = confirmDiscardButton.textContent;
-    confirmDiscardButton.textContent = t("清空历史");
-    void showConfirmModal(t("将删除本机全部历史记录，且无法撤销。确定清空？")).then((result) => {
-      confirmDiscardButton.textContent = originalText;
-      resolve(result);
-    });
+  return showConfirmModal(t("将删除本机全部历史记录，且无法撤销。确定清空？"), {
+    action: t("清空历史")
   });
 }
 
-/** @lang zh-CN 模态壳：显示给定文案并等待选择（Esc/取消=false，「确认」=true）。 / @lang en Modal shell: shows the given copy and awaits a choice (Esc/Cancel=false, confirm=true). */
-function showConfirmModal(message: string): Promise<boolean> {
+/**
+ * @lang zh-CN 显示已翻译的确认说明、标题和按钮。默认使用弃改文案。Esc 或取消返回 false，确认返回 true。
+ * @lang en Show localized confirmation details, title and action. Defaults to discard copy. Esc or Cancel returns false, confirm returns true.
+ */
+function showConfirmModal(message: string, {
+  title = t("放弃未保存的修改？"),
+  action = t("放弃修改并继续")
+} = {}): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     let decided = false;
     const previousActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -2376,7 +2419,10 @@ function showConfirmModal(message: string): Promise<boolean> {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); finish(false); }
     };
+    /** @lang zh-CN 在打开前设置本次操作的标题、说明和按钮。 / @lang en Set this action's title, details and button before showing the dialog. */
+    confirmTitle.textContent = title;
     confirmMessage.textContent = message;
+    confirmDiscardButton.textContent = action;
     confirmScrim.classList.add("confirm-scrim--active");
     window.addEventListener("keydown", onKeyDown, true);
     confirmCancelButton.focus();
@@ -2397,37 +2443,81 @@ function formatOpenedAt(stamp: string): string {
   return date.toISOString().slice(0, 10);
 }
 
+/** @lang zh-CN 每个标签在途的保存，防止同一文档的写入乱序。 / @lang en In-flight saves by tab to prevent out-of-order writes for one document. */
+const savingTabs = new Set<string>();
+
+/**
+ * @lang zh-CN
+ * 保存捕获时的原文。另存目标只由原生对话框提供，返回结果按标签 id 写回，期间的新输入仍为未保存。
+ * @lang en
+ * Save the captured source. Save As obtains its target from the native picker only; results apply
+ * to the captured tab ID and subsequent edits remain dirty.
+ */
 async function saveDocument(forceSaveAs: boolean): Promise<void> {
+  const tabId = tabs[activeIndex].id;
+  if (savingTabs.has(tabId)) return;
+  savingTabs.add(tabId);
   try {
-    // 中文：源码视图开着先落盘源码编辑——保存必须读到源码框的最新文本，而不是上一次回写的内容。
-    // English: With the source view open, flush source edits first — saving must observe the
-    //       textarea's latest text, not the previous apply-back's content.
-    await flushSourceEdits();
-    restoreOriginalAssets();
+    // 中文：HTML 源码框的防抖编辑先回写。纯文本已同步写入缓冲。
+    // English: Flush debounced HTML source edits. Plain text already lives in its buffer.
+    const rich = activeUsesRichText();
+    if (rich) await flushSourceEdits();
+    if (tabs[activeIndex].id !== tabId) return;
+
+    const original = state();
     const content = readEditorContent();
-    if (forceSaveAs || !state().path) {
-      const result = await invoke<SaveResult | null>("save_document_as", { content, suggestedName: ensureHtmlExtension(getDocumentLabel(state().path)) });
+    let path = original.path;
+    let baseDir = original.baseDir;
+    if (forceSaveAs || !path) {
+      const label = getDocumentLabel(path);
+      const result = await invoke<SaveResult | null>("save_document_as", {
+        content,
+        suggestedName: rich ? ensureHtmlExtension(label) : label,
+        sourcePath: path,
+        english: getLanguage() === "en"
+      });
       if (!result) return;
-      // 中文：整体展开既有状态——丢字段（如 documentPrefix/Suffix）会破坏重组不变量。
-      // English: Spread the existing state wholesale — dropping fields (e.g. documentPrefix/Suffix)
-      //       would break the reassembly invariant.
-      replaceActiveDocument({ ...state(), content, path: result.path, dirty: false });
+      path = result.path;
+      if (!rich) baseDir = result.baseDir;
     } else {
-      await invoke("save_document", { path: state().path, content });
-      replaceActiveDocument({ ...state(), content, dirty: false });
+      await invoke("save_document", { path, content });
     }
-    await applyDocumentToEditor(state());
-    refreshDocumentHeader();
-    // 中文：保存成功 → 草稿作废（F7）；另存为可能改变路径 → 会话存档同步（F5）。
-    // English: A successful save voids the draft (F7); save-as may change the path, so the session
-    //          archive follows (F5).
-    discardDraftForTab(tabs[activeIndex].id);
+
+    // 中文：写盘期间切标签或继续输入时，保存结果仍属于原标签和原快照。
+    // English: A tab switch or further typing does not change the saved tab or snapshot.
+    const index = tabs.findIndex((tab) => tab.id === tabId);
+    if (index < 0) return;
+    const current = tabs[index].document;
+    const changed = current.content !== original.content;
+    const saved = { ...current, content: changed ? current.content : content, path, baseDir, dirty: changed };
+    tabs = tabs.map((tab) => tab.id === tabId ? { ...tab, document: saved } : tab);
+    if (!changed) discardDraftForTab(tabId);
+    if (index === activeIndex) {
+      if (rich && !changed) await applyDocumentToEditor(saved);
+      if (!rich && path !== original.path) {
+        plainText.rebase(baseDir);
+        resetExplorerFor(saved);
+        await renderExplorerTree();
+      }
+      refreshDocumentHeader();
+      setStatus(t(changed ? "已修改，尚未保存" : "已保存"));
+    } else {
+      renderTabStrip();
+    }
     persistSession();
-    setStatus(t("已保存"));
-  } catch (error) { setStatus(tf("保存失败：{error}", { error: formatError(error) })); }
+  } catch (error) {
+    setStatus(tf("保存失败：{error}", { error: formatError(error) }));
+  } finally {
+    savingTabs.delete(tabId);
+  }
 }
 
-function formatError(error: unknown): string { return typeof error === "string" ? error : t("发生未知错误。"); }
+
+/** @lang zh-CN 把稳定的原生错误码映射为界面提示。 / @lang en Map stable native error codes to localized UI messages. */
+function formatError(error: unknown): string {
+  if (error === "[file.format_mismatch]") return t("另存为仅支持与当前文档格式相同的扩展名。");
+  return typeof error === "string" ? error : t("发生未知错误。");
+}
 
 /** @lang zh-CN 目录树条目的 Rust 序列化形态（list_directory_tree 返回，camelCase）。 / @lang en Rust shape of a tree entry (from list_directory_tree, camelCase). */
 interface TreeEntryPayload { name: string; isDir: boolean; size: number; isSupportedAsset: boolean; }
@@ -2958,7 +3048,9 @@ function buildTreeRow(entry: TreeEntryPayload, entryPath: string, expanded: bool
   const icon = document.createElement("span");
   icon.textContent = entry.isDir ? "📁" : entry.isSupportedAsset ? "🖼" : "📄";
   row.appendChild(icon);
+  /** @lang zh-CN 条目名称。行内重命名时由输入框占用其位置。 / @lang en The entry label, replaced visually by its field during inline rename. */
   const name = document.createElement("span");
+  name.className = "tree__entry-name";
   name.textContent = entry.name;
   row.appendChild(name);
   // 中文：单击选中（重绘使高亮稳定持久，不靠 :hover）；双击打开——click 与 dblclick 并存时
@@ -3079,7 +3171,7 @@ function buildTreeMenuItems(entryPath: string, isDir: boolean): Array<{ label: s
   const noDocument = state().baseDir === null;
   items.push({
     label: noDocument ? tf("{label}（需先打开文档）", { label: t("插入本地图片…") }) : t("插入本地图片…"),
-    disabled: noDocument,
+    disabled: noDocument || !activeUsesRichText(),
     run: () => { void insertLocalImage(); }
   });
   return items;
@@ -3239,8 +3331,12 @@ async function renameEntry(entryPath: string): Promise<void> {
 async function deleteEntry(entryPath: string): Promise<void> {
   const parentDir = parentPath(entryPath) ?? explorerRootPath;
   const name = pathLeafName(entryPath);
+  /** @lang zh-CN 告知将移入回收站的具体条目与恢复方式。 / @lang en Identify the item to recycle and how it can be restored. */
   const message = tf("将把 {name} 移入回收站。需要时可以从此电脑的回收站还原。", { name });
-  if (!(await showConfirmModal(message))) return;
+  if (!(await showConfirmModal(message, {
+    title: t("删除到回收站？"),
+    action: t("移入回收站")
+  }))) return;
   try {
     await invoke("delete_explorer_entry", { parentDir, name });
     setStatus(tf("已将 {name} 移入回收站", { name }));
@@ -3273,6 +3369,7 @@ async function deleteEntry(entryPath: string): Promise<void> {
  * insert must deal only in relative paths.
  */
 async function insertLocalImage(): Promise<void> {
+  if (!activeUsesRichText()) return;
   const documentDir = state().baseDir;
   if (!documentDir) {
     setStatus(t("请先打开或保存一个文档，再插入图片。"));
@@ -3414,10 +3511,11 @@ async function toggleExpandDir(entryPath: string): Promise<void> {
 async function showAssetPreview(absolutePath: string): Promise<void> {
   const baseDir = state().baseDir;
   if (!baseDir) return;
+  const tabId = tabs[activeIndex].id;
   const relativePath = relativePathFrom(baseDir, absolutePath);
   try {
     const dataUri = await invoke<string | null>("resolve_document_asset", { baseDir, relativePath });
-    if (!dataUri) return;
+    if (!dataUri || tabs[activeIndex].id !== tabId) return;
     const size = Math.round((dataUri.length - dataUri.indexOf(",") - 1) * 3 / 4 / 1024);
     explorerPreview.hidden = false;
     explorerPreview.textContent = "";
@@ -3429,7 +3527,9 @@ async function showAssetPreview(absolutePath: string): Promise<void> {
     const insert = document.createElement("button");
     insert.type = "button";
     insert.textContent = t("插入相对引用");
+    insert.disabled = !activeUsesRichText();
     insert.addEventListener("click", () => {
+      if (!activeUsesRichText() || tabs[activeIndex].id !== tabId) return;
       editor?.insertContent(`<img src="${relativePath}" alt="">`);
       editor?.nodeChanged();
     });
@@ -3528,6 +3628,9 @@ function applyThemeToDom(theme: ThemeDef): void {
   //       scrollbars, checkboxes) render with the UA dark/light scheme, avoiding black-on-dark
   //       text and white selected rows in native popups under dark themes (2026-11-19 feedback).
   root.style.setProperty("color-scheme", theme.dark ? "dark" : "light");
+  // 中文：资源树派生色使用同一明暗判断，兼容尚不支持 light-dark() 的 WebView。
+  // English: Feed the same theme kind to explorer colors on WebViews without light-dark().
+  root.classList.toggle("theme-dark", theme.dark);
   const tokens = theme.tokens;
   root.style.setProperty("--t-bg", tokens.bg);
   root.style.setProperty("--t-bg2", tokens.bg2);
@@ -3617,14 +3720,9 @@ function applyShellLanguage(): void {
   if (discardButton) discardButton.textContent = t("全部丢弃");
   // 中文：拖放提示。
   const drop = document.getElementById("drop-indicator");
-  if (drop) drop.textContent = t("释放以打开 HTML 文件");
-  // 中文：弃改确认卡（标题与两个按钮）。
-  const confirmTitle = document.getElementById("confirm-title");
-  if (confirmTitle) confirmTitle.textContent = t("放弃未保存的修改？");
-  const cancelButton = document.getElementById("confirm-cancel");
-  if (cancelButton) cancelButton.textContent = t("取消");
-  const discardConfirm = document.getElementById("confirm-discard");
-  if (discardConfirm) discardConfirm.textContent = t("放弃修改并继续");
+  if (drop) drop.textContent = t("释放以打开文档");
+  /** @lang zh-CN 确认卡共享的取消文案，标题与确认文案随操作设置。 / @lang en Localize Cancel, shared by all confirmation flows. Each action supplies the other copy. */
+  confirmCancelButton.textContent = t("取消");
   // 中文：状态栏初始文案（动态值随运行事件覆盖）。
   const save = document.getElementById("status-save");
   if (save) save.textContent = t("已保存");
@@ -3703,6 +3801,7 @@ function rebuildShellChrome(): void {
   renderAppToolbar();
   renderTabStrip();
   refreshDocumentHeader();
+  plainText.localize();
   renderSidebarModeStrip();
   refreshOutlineIfVisible();
   refreshSearchIfVisible();
@@ -3826,11 +3925,12 @@ function collectOutlineEntries(): OutlineEntry[] {
  */
 function renderDocumentOutline(): void {
   explorerOutline.textContent = "";
-  const entries = collectOutlineEntries();
+  const rich = activeUsesRichText();
+  const entries = rich ? collectOutlineEntries() : [];
   if (entries.length === 0) {
     const empty = document.createElement("div");
     empty.className = "outline__empty";
-    empty.textContent = t("文档没有标题（h1–h6），无法生成大纲");
+    empty.textContent = rich ? t("文档没有标题（h1–h6），无法生成大纲") : t("当前格式暂不支持大纲。");
     explorerOutline.appendChild(empty);
     return;
   }
@@ -3950,19 +4050,22 @@ const SEARCH_MAX_HITS_PER_FILE = 20;
  */
 function runSidebarSearch(): void {
   explorerSearchResults.textContent = "";
+  const rich = activeUsesRichText();
+  explorerSearchInput.hidden = !rich;
   const query = explorerSearchInput.value;
   // 中文：空查询显示引导文案（不显示"未找到"，避免误解为搜索无果）。
   // English: A blank query shows the guidance text (not "no results", which would imply a real
   //          search came up empty).
-  if (query.trim().length === 0) {
+  if (!rich || query.trim().length === 0) {
     const hint = document.createElement("div");
     hint.className = "explorer__search-empty";
-    hint.textContent = t("输入关键字，在所有打开的文档中查找");
+    hint.textContent = rich ? t("输入关键字，在所有打开的 HTML 文档中查找") : t("当前格式暂不支持搜索。");
     explorerSearchResults.appendChild(hint);
     return;
   }
   let groupsWithHits = 0;
   tabs.forEach((tab, index) => {
+    if (!usesRichTextEditor(editorFormat(tab.document.path))) return;
     const scan = scanContentLineHits(tab.document.content, query, SEARCH_MAX_HITS_PER_FILE);
     if (scan.hits.length === 0) return;
     groupsWithHits += 1;
@@ -4126,11 +4229,12 @@ function clampSourceWidth(width: number): number {
  * stay in sync.
  */
 function applySourceViewLayout(): void {
-  workbench.dataset.sourceView = sourceViewMode;
-  sourcePane.hidden = sourceViewMode === "modal";
-  sourceResizer.hidden = sourceViewMode !== "split";
-  sourcePane.style.flex = sourceViewMode === "full" ? "1 1 auto" : `0 0 ${sourceWidth}px`;
-  sourceSyncLabel.hidden = sourceViewMode !== "split";
+  const mode = activeUsesRichText() ? sourceViewMode : "modal";
+  workbench.dataset.sourceView = mode;
+  sourcePane.hidden = mode === "modal";
+  sourceResizer.hidden = mode !== "split";
+  sourcePane.style.flex = mode === "full" ? "1 1 auto" : `0 0 ${sourceWidth}px`;
+  sourceSyncLabel.hidden = mode !== "split";
   sourceResizer.setAttribute("aria-valuemin", String(SOURCE_MIN_WIDTH));
   sourceResizer.setAttribute("aria-valuemax", String(Math.max(SOURCE_MIN_WIDTH, workbench.clientWidth - 320)));
   sourceResizer.setAttribute("aria-valuenow", String(sourceWidth));
@@ -4158,7 +4262,7 @@ let sourceApplyInFlight: Promise<void> | null = null;
  * write-back (same as tab switching).
  */
 function applySourceTextToEditor(): Promise<void> {
-  if (!editor || sourceViewMode === "modal") return Promise.resolve();
+  if (!editor || !activeUsesRichText() || sourceViewMode === "modal") return Promise.resolve();
   const text = sourceTextarea.value;
   const sequence = ++sourceApplySequence;
   isReplacingContent = true;
@@ -4237,7 +4341,7 @@ async function flushSourceEdits(): Promise<void> {
  * apply-back); ordinary mirrors skip a focused textarea (caret conflict) and preserve scroll.
  */
 function refreshSourceTextFromEditor(force = false): void {
-  if (sourceViewMode === "modal" || !editor) return;
+  if (sourceViewMode === "modal" || !editor || !activeUsesRichText()) return;
   if (!force && document.activeElement === sourceTextarea) return;
   const previousScrollTop = sourceTextarea.scrollTop;
   sourceTextarea.value = state().content;
@@ -4254,7 +4358,7 @@ function refreshSourceTextFromEditor(force = false): void {
  * (asset refs restored) and focuses it; the mode persists.
  */
 async function setSourceViewMode(mode: SourceViewMode): Promise<void> {
-  if (mode === sourceViewMode) return;
+  if (mode === sourceViewMode || !activeUsesRichText()) return;
   if (sourceViewMode !== "modal") await flushSourceEdits();
   sourceViewMode = mode;
   localStorage.setItem(SOURCE_VIEW_KEY, mode);
@@ -4276,7 +4380,7 @@ let sourceScrollSyncLock = false;
 
 /** @lang zh-CN 把编辑器滚动位置按比例映射到源码框（split 且开关打开时）。 / @lang en Map the editor's scroll position onto the source textarea proportionally (in split with the toggle on). */
 function syncScrollFromEditorToSource(): void {
-  if (!sourceSyncScrollEnabled || sourceViewMode !== "split" || sourceScrollSyncLock) return;
+  if (!sourceSyncScrollEnabled || sourceViewMode !== "split" || sourceScrollSyncLock || !activeUsesRichText()) return;
   const editorScrollElement = editor?.getDoc()?.scrollingElement ?? null;
   if (!editorScrollElement) return;
   const maxEditor = editorScrollElement.scrollHeight - editorScrollElement.clientHeight;
@@ -4556,9 +4660,10 @@ async function restoreDrafts(): Promise<void> {
   renderDraftBanner();
   for (const draft of drafts) {
     const content = draft.content ?? "";
-    if (content.length === 0) continue;
-    const existingIndex = draft.origin
-      ? tabs.findIndex((tab) => tab.document.path !== null && tab.document.path === draft.origin)
+    const origin = draft.origin;
+    if (content.length === 0 && !origin) continue;
+    const existingIndex = origin
+      ? tabs.findIndex((tab) => tab.document.path !== null && normalizeWindowsPath(tab.document.path) === normalizeWindowsPath(origin))
       : -1;
     if (existingIndex >= 0) {
       // 中文：先切到该 Tab（switchToTab 会 flush 当前内容），再换内容并置脏。
@@ -4566,13 +4671,24 @@ async function restoreDrafts(): Promise<void> {
       //          the draft and mark it dirty.
       await switchToTab(existingIndex);
       tabs = tabs.map((tab, index) => (index === existingIndex
-        ? { ...tab, document: { ...tab.document, content, dirty: true } }
+        ? { ...tab, document: { ...documentFromContent(content, tab.document.path, tab.document.baseDir), dirty: true } }
         : tab));
       await applyDocumentToEditor(state());
       refreshDocumentHeader();
       continue;
     }
-    const appended = appendDocumentTab(tabs, { ...state(), content, path: draft.origin, dirty: true, baseDir: state().baseDir });
+    // 中文：重开原文件以恢复本会话写授权及相对图基目录。文件消失时仍可另存草稿。
+    // English: Reopen the origin to restore session write access and its image base. A missing origin can still be saved as a new file.
+    let restored = documentFromContent(content, origin, null);
+    if (origin && !usesRichTextEditor(editorFormat(origin))) {
+      try {
+        const payload = await invoke<DocumentPayload>("open_document_path", { path: normalizeWindowsPath(origin) });
+        restored = documentFromPayload({ ...payload, content });
+      } catch (error) {
+        setStatus(tf("无法打开文件：{error}", { error: formatError(error) }));
+      }
+    }
+    const appended = appendDocumentTab(tabs, { ...restored, dirty: true });
     if (!appended) { setStatus(tf("标签页已达上限（{max}），部分草稿未恢复。", { max: MAX_TABS })); break; }
     tabs = appended;
     await switchToTab(tabs.length - 1);

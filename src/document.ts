@@ -1,5 +1,5 @@
 import { t, tf } from "./ui/strings";
-import { DEFAULT_DOCUMENT_EXTENSION, getDocumentFormat, isSupportedDocumentPath } from "./document-format";
+import { DEFAULT_DOCUMENT_EXTENSION, getDocumentFormat, isSupportedDocumentPath, usesRichTextEditor, type DocumentFormat } from "./document-format";
 
 /**
  * @lang zh-CN
@@ -115,14 +115,24 @@ export function buildDiscardConfirmMessage(path: string | null): string {
   return tf("当前文档 {label} 有尚未保存的修改。继续操作将放弃这些修改，且无法撤销。", { label: getDocumentLabel(path) });
 }
 
-/** 将已读取的本地文档转换为干净的编辑状态（同时缓存整页拆分段，供编辑器往返重组）。 */
+/** @lang zh-CN 按文件扩展名选择编辑通道，未命名文档默认 HTML。 / @lang en Select the editing family by filename; untitled documents default to HTML. */
+export function editorFormat(path: string | null): DocumentFormat {
+  return path === null ? "html" : getDocumentFormat(path) ?? "html";
+}
+
+/** @lang zh-CN 将原生读取结果转换成干净文档。 / @lang en Build a clean document from a native open result. */
 export function documentFromPayload(payload: DocumentPayload): DocumentState {
-  const parts = splitDocumentParts(payload.content);
+  return documentFromContent(payload.content, payload.path, payload.baseDir);
+}
+
+/** @lang zh-CN 打开或恢复整篇原文；只给 HTML 缓存拆分段。 / @lang en Open or restore complete source; only HTML has cached body wrappers. */
+export function documentFromContent(content: string, path: string | null, baseDir: string | null): DocumentState {
+  const parts = usesRichTextEditor(editorFormat(path)) ? splitDocumentParts(content) : { prefix: "", suffix: "" };
   return {
-    content: payload.content,
-    path: payload.path,
+    content,
+    path,
     dirty: false,
-    baseDir: payload.baseDir,
+    baseDir,
     documentPrefix: parts.prefix,
     documentSuffix: parts.suffix
   };

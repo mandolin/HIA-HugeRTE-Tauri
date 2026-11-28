@@ -5,6 +5,7 @@ import themesSource from "./ui/themes.ts?raw";
 import documentSource from "./document.ts?raw";
 import formatSource from "./document-format.ts?raw";
 import markdownRenderSource from "./markdown/render.ts?raw";
+import plainTextViewSource from "./ui/plain-text-view.ts?raw";
 import rustSource from "../src-tauri/src/lib.rs?raw";
 
 /**
@@ -45,12 +46,13 @@ describe("契约冻结：界面状态键（docs/contract-freeze.md §5）", () =
     // 中文：W-hrt-P17 新增（2.0.0）——工作目录路径。属增量键，不在 1.0.x 承诺之内。
     // English: Added by W-hrt-P17 (2.0.0) — the working-directory path. An additive key, outside the
     //          1.0.x promise.
-    "hia-hugerte.working-directory"
+    "hia-hugerte.working-directory",
+    "hia-hugerte.markdown-split"
   ];
 
   it.each(frozenKeys)("冻结键仍被使用：%s", (key) => {
     expect(
-      mainSource.includes(key) || stringsSource.includes(key) || themesSource.includes(key)
+      mainSource.includes(key) || stringsSource.includes(key) || themesSource.includes(key) || plainTextViewSource.includes(key)
     ).toBe(true);
   });
 });
@@ -146,9 +148,9 @@ describe("契约冻结：文档格式（docs/contract-freeze.md §1）", () => {
     //       literals in its match arm (a trust boundary must decide for itself).
     expect(formatSource).toContain('export const MARKDOWN_DOCUMENT_EXTENSIONS = ["md", "markdown"] as const;');
     expect(formatSource).toContain('export const TEXT_DOCUMENT_EXTENSIONS = ["txt", "text", "log"] as const;');
-    expect(rustSource).toContain(
-      '"htm" | "html" | "md" | "markdown" | "txt" | "text" | "log"'
-    );
+    expect(rustSource).toContain('extensions: &["html", "htm"]');
+    expect(rustSource).toContain('extensions: &["md", "markdown"]');
+    expect(rustSource).toContain('extensions: &["txt", "text", "log"]');
   });
 
   it("§1 承诺的换行保真仍有测试支撑", () => {
@@ -160,19 +162,14 @@ describe("契约冻结：文档格式（docs/contract-freeze.md §1）", () => {
     expect(rustSource).toContain("fn markdown_文档的换行与无尾换行原样往返");
   });
 
-  it("纯文本通道接线前，打开闸门必须存在（防数据损坏）", () => {
-    // 中文：**这条是数据保护闸，不是功能限制**。原生层已允许读写 .md/.txt，但前端目前只有
-    //       HugeRTE 一条 HTML 通道——它会把 Markdown/纯文本按 HTML 重新序列化，打开再保存即
-    //       破坏原文。因此 `openPayload` 必须先拒绝非 HTML 格式。等纯文本通道接线后，这条断言
-    //       应当被替换为「分流到对应通道」的断言，而不是直接删掉（删掉即失去保护）。
-    // English: **This is a data-protection gate, not a feature limitation.** The native layer already
-    //       reads/writes .md/.txt, but the frontend has only the HugeRTE HTML channel — it
-    //       re-serialises Markdown/plain text as HTML, so opening then saving destroys the original.
-    //       `openPayload` must therefore refuse non-HTML formats first. Once the plain-text channel is
-    //       wired, replace this with a routing assertion rather than deleting it (deleting loses the
-    //       protection).
-    expect(mainSource).toContain("usesRichTextEditor(getDocumentFormat(payload.path) ?? \"html\")");
-    expect(mainSource).toContain("会破坏原文，故已拒绝打开");
+  it("打开与保存按格式分流，纯文本只读取原文缓冲", () => {
+    // 中文：分流保护代替打开闸门，原文不会经过 HTML 重新序列化。
+    // English: Format routing replaces the open gate and protects raw text from HTML serialization.
+    expect(mainSource).toContain("appendDocumentTab(tabs, documentFromPayload(payload))");
+    expect(mainSource).toMatch(/if \(!usesRichTextEditor\(format\)\) \{\s*plainText\.show\(format, documentState\.content, documentState\.baseDir\);/);
+    expect(mainSource).toContain("if (!activeUsesRichText()) return plainText.content;");
+    expect(documentSource).toContain('? splitDocumentParts(content) : { prefix: "", suffix: "" }');
+    expect(rustSource).toContain("let path = save_as_path(selected, format)?;");
   });
 
   it("Markdown 渲染器保持默认安全配置（html:false 等四项）", () => {

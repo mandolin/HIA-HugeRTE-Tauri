@@ -80,6 +80,9 @@ select option, select optgroup { background-color: var(--c-surface); color: var(
    line by line against the same lesson). The menubar's hidden mode keeps its row as a zero-height
    placeholder (see .menubar[data-mode=hidden]). */
 .application-shell { display: grid; grid-template-rows: auto auto auto auto minmax(0, 1fr) auto 0; height: 100%; }
+/* 中文：文本通道的窄窗由工作区宽度决定，标签内容不能撑宽网格。
+   English: Keep the text workbench within the viewport when tabs have large intrinsic widths. */
+.application-shell:has(.plain-text:not([hidden])) { grid-template-columns: minmax(0, 1fr); }
 /* 中文：Banner 使用专用 banner token（W-hrt-P16 修复：此前误用 --c-accent，导致换主题时
    Banner 跟随强调色而非各主题专属的横幅色——默认主题两者恰好同为深蓝故一直未暴露）。
    English: The banner uses its dedicated banner tokens (W-hrt-P16 fix: it previously used
@@ -195,10 +198,39 @@ select option, select optgroup { background-color: var(--c-surface); color: var(
 /* English: Full-area switch — the editor pane hides entirely (.tox goes with it); the source
    pane's flex is controlled inline by JS. */
 .editor-container > .workbench[data-source-view="full"] > .editor-pane { display: none; }
+.editor-container > .workbench:is([data-document-format="markdown"], [data-document-format="text"]) > .editor-pane { display: none; }
 .source-resizer { flex: none; width: .4rem; margin: 0 -.475rem; border-radius: .25rem; cursor: col-resize; touch-action: none; background: transparent; }
 .source-resizer[hidden] { display: none; }
 .source-resizer:hover, body.source-resizing .source-resizer { background: var(--c-accent-mid); }
 .source-resizer:focus-visible { background: var(--c-accent-mid); outline: 2px solid var(--c-accent); outline-offset: 1px; }
+
+/* 中文：独立文本面板使用全主题语义色，预览正文只在面板内排版。
+   English: The independent text pane uses theme colors; preview typography stays scoped. */
+.plain-text { flex: 1 1 auto; min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; border: 1px solid var(--c-border); border-radius: .45rem; background: var(--c-surface); }
+.plain-text[hidden], .plain-text [hidden] { display: none; }
+.plain-text__head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-height: 2.35rem; padding: .25rem .5rem .25rem .7rem; border-bottom: 1px solid var(--c-border-2); background: var(--c-page-bg); font-size: .88rem; }
+.plain-text__head button { white-space: nowrap; padding: .2rem .55rem; border: 1px solid var(--c-border); border-radius: .3rem; background: var(--c-surface); color: var(--c-text); font: inherit; cursor: pointer; }
+.plain-text__head button:is(:hover, [aria-pressed="true"]) { background: var(--c-selected); color: var(--c-text); }
+.plain-text :is(button, textarea, [role="separator"]):focus-visible { outline: 2px solid var(--c-accent); outline-offset: -2px; }
+.plain-text__panes { display: grid; min-width: 0; min-height: 0; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.plain-text__panes[data-layout="split"] { grid-template-columns: clamp(235px, calc(var(--plain-text-split) - 4px), calc(100% - 243px)) 8px minmax(0, 1fr); }
+.plain-text__input { width: 100%; min-width: 0; min-height: 0; resize: none; padding: 1rem 1.2rem; border: 0; background: var(--c-surface); color: var(--c-text); font: var(--plain-text-size, 16px)/1.7 ui-monospace, monospace; }
+.plain-text__divider { display: grid; place-items: center; border-inline: 1px solid var(--c-border-soft); background: var(--c-page-bg); cursor: col-resize; touch-action: none; }
+.plain-text__divider::before { content: ""; width: 2px; height: 1.5rem; border-radius: 2px; background: var(--c-border); }
+.plain-text__divider:is(:hover, :focus-visible)::before { background: var(--c-accent); }
+.markdown-preview { min-width: 0; min-height: 0; overflow: auto; background: var(--c-surface); color: var(--c-text); }
+.markdown-preview__head { margin: 0; position: sticky; top: 0; padding: .4rem 1rem; border-bottom: 1px solid var(--c-border-soft); background: var(--c-page-bg); color: var(--c-text-2); font-size: .82rem; }
+.markdown-preview article { padding: 1rem 1.3rem; overflow-wrap: anywhere; font-size: var(--plain-text-size, 16px); line-height: 1.65; }
+.markdown-preview article > :first-child { margin-top: 0; }
+.markdown-preview h1 { padding-bottom: .35em; border-bottom: 1px solid var(--c-border-soft); font-size: 1.55em; }
+.markdown-preview h2 { font-size: 1.22em; }
+.markdown-preview :is(ul, ol) { padding-inline-start: 1.45em; }
+.markdown-preview blockquote { margin-inline: 0; padding-inline-start: .9em; border-inline-start: 3px solid var(--c-border); color: var(--c-text-2); }
+.markdown-preview pre { max-width: 100%; overflow: auto; padding: .55em .75em; border-radius: .25rem; background: var(--c-page-bg); }
+.markdown-preview img { max-width: 100%; height: auto; }
+.markdown-preview__link { color: var(--c-accent); text-decoration: underline dotted; }
+.markdown-preview__missing { display: inline-block; padding: .45em .65em; border: 1px solid var(--c-border); border-radius: .3rem; background: var(--c-page-bg); color: var(--c-text-2); }
+.markdown-preview__missing small { display: block; }
 body.source-resizing { cursor: col-resize; user-select: none; }
 
 /* 中文：资源管理侧栏（原型稿 2，W-hrt-P4 F1 / ADR-0003 只读）：定宽、自身滚动、
@@ -240,9 +272,11 @@ body.source-resizing { cursor: col-resize; user-select: none; }
    English: The pane container and panes — the container fills row 2 and each pane lays out
    internally; [hidden] uses display:none to override display:grid so only the active pane
    participates in layout. */
-.explorer__panes { min-height: 0; min-width: 0; display: grid; }
-.explorer__pane { min-height: 0; min-width: 0; display: grid; }
-.explorer__pane[data-pane="files"] { grid-template-rows: auto auto minmax(0, 1fr) auto; }
+.explorer__panes { min-height: 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
+.explorer__pane { min-height: 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
+/* 中文：浏览根来源条单独占一行，目录树使用剩余空间。
+   English: Give the root indicator a content-sized row and the tree the remaining height. */
+.explorer__pane[data-pane="files"] { grid-template-rows: auto auto auto minmax(0, 1fr) auto; }
 .explorer__pane--stack { grid-template-rows: auto minmax(0, 1fr); }
 .explorer__pane[hidden] { display: none; }
 /* 中文：文档大纲态（维护者 2026-11-16 定案：层级参考线 + 可折叠 + 点击跳转）。缩进与参考线
@@ -356,12 +390,26 @@ body.explorer-resizing { cursor: col-resize; user-select: none; }
 .tree__caret { width: 1.15rem; flex: none; border: none; background: transparent; color: var(--c-text-muted); font-size: .72rem; cursor: pointer; padding: 0; }
 .tree__caret:hover, .tree__caret:focus-visible { color: var(--c-accent); }
 .tree__empty { padding: .3rem .5rem; color: var(--c-text-disabled); font-size: .8rem; }
-/* 中文：树内行内编辑输入框（W-hrt-P17 新建/重命名）——占满剩余宽度、沿用树行字号，
-   让"就地改名"在视觉上仍是那一行，而不是弹出一个新控件。 */
-/* English: Inline edit input inside the tree (W-hrt-P17 new/rename) — fills the remaining width at
-   the tree-row font size so renaming in place still looks like that same row rather than a new
-   control appearing. */
-.tree__row .tree__inline-input { flex: 1 1 auto; min-width: 0; font: inherit; padding: .06rem .3rem; border: 1px solid var(--c-accent); border-radius: .22rem; background: var(--c-surface); color: var(--c-text); }
+/* 中文：统一树内新建和行内重命名的主题样式。重命名时在现有行内使用可用宽度。
+   English: Theme both creation and inline rename. Renaming uses the available width in its existing row. */
+.tree .tree__inline-input { flex: 1 1 auto; min-width: 0; font: inherit; padding: .06rem .3rem; border: 1px solid var(--c-explorer-accent); border-radius: .22rem; background: var(--c-surface); color: var(--c-explorer-text); }
+.tree__inline-input:focus-visible { outline: 2px solid var(--c-explorer-accent); outline-offset: -2px; }
+/* 中文：重命名期间由行内输入框占据名称位置，退出编辑后重新显示名称。
+   English: The inline field takes the label's place during rename. The label returns when editing ends. */
+.tree__row:has(> .tree__inline-input) > .tree__entry-name { display: none; }
+
+/* 中文：资源树小字号操作保留主题色相，同时在浅深主题各自的背景上加强文字对比度。
+   English: Small explorer controls retain their theme hues with stronger foreground contrast. */
+.explorer, .tree-menu {
+  --c-explorer-reference: black;
+  --c-explorer-danger: var(--c-danger-strong);
+  --c-explorer-text: color-mix(in srgb, var(--c-text) 76%, var(--c-explorer-reference));
+  --c-explorer-accent: color-mix(in srgb, var(--c-accent) 66%, var(--c-explorer-reference));
+}
+.theme-dark :is(.explorer, .tree-menu) {
+  --c-explorer-reference: white;
+  --c-explorer-danger: color-mix(in srgb, var(--c-danger) 47%, white);
+}
 
 /* 中文：树条目右键菜单（W-hrt-P17 管理入口）。绝对定位于视口，随点击位置出现；
    复用外壳既有的浮层关闭机制（外点/Esc/编辑区点击），不另造一套。 */
@@ -369,23 +417,24 @@ body.explorer-resizing { cursor: col-resize; user-select: none; }
    at the click point; reuses the shell's existing floater-dismissal mechanism (outside click/Esc/
    editor click) instead of inventing a second one. */
 .tree-menu { position: fixed; z-index: 60; min-width: 11.5rem; padding: .22rem; border: 1px solid var(--c-border); border-radius: .4rem; background: var(--c-surface); box-shadow: 0 8px 24px rgb(0 0 0 / .16); font-size: .84rem; }
-.tree-menu__item { display: flex; align-items: center; gap: .45rem; width: 100%; padding: .3rem .5rem; border: none; border-radius: .26rem; background: transparent; color: var(--c-text); font: inherit; text-align: left; cursor: pointer; }
+.tree-menu__item { display: flex; align-items: center; gap: .45rem; width: 100%; padding: .3rem .5rem; border: none; border-radius: .26rem; background: transparent; color: var(--c-explorer-text); font: inherit; text-align: left; cursor: pointer; }
 .tree-menu__item:hover:not(:disabled), .tree-menu__item:focus-visible:not(:disabled) { background: var(--c-hover); }
 .tree-menu__item:disabled { color: var(--c-text-disabled); cursor: default; }
-.tree-menu__item--danger { color: var(--c-danger); }
+.tree-menu__item:focus-visible:not(:disabled) { outline: 2px solid var(--c-explorer-accent); outline-offset: -2px; }
+.tree-menu__item--danger:not(:disabled) { color: var(--c-explorer-danger); }
 .tree-menu__sep { height: 1px; margin: .2rem .35rem; background: var(--c-border); }
 
 /* 中文：浏览根来源指示条（W-hrt-P17 原型 v1 §①）——写能力要求"我在哪棵树下"始终可见。 */
 /* English: Browsing-root source indicator (W-hrt-P17 prototype v1 §1) — write capability requires
    "which tree am I in" to stay visible. */
-.explorer__rootsource { display: flex; align-items: center; gap: .3rem; padding: .25rem .45rem; border-bottom: 1px solid var(--c-border); background: var(--c-surface-alt); font-size: .78rem; color: var(--c-text-2); min-width: 0; }
+.explorer__rootsource { display: flex; align-items: center; gap: .3rem; padding: .25rem .45rem; border-bottom: 1px solid var(--c-border); background: var(--c-surface-alt); font-size: .78rem; color: var(--c-explorer-text); min-width: 0; }
 .explorer__rootsource-tag { flex: none; padding: .06rem .34rem; border-radius: .2rem; font-size: .72rem; font-weight: 600; }
-.explorer__rootsource-tag--work { background: color-mix(in srgb, var(--c-accent) 16%, var(--c-surface)); color: var(--c-accent); }
-.explorer__rootsource-tag--doc { background: var(--c-hover); color: var(--c-text-2); }
+.explorer__rootsource-tag--work { background: color-mix(in srgb, var(--c-accent) 16%, var(--c-surface)); color: var(--c-explorer-accent); }
+.explorer__rootsource-tag--doc { background: var(--c-hover); }
 .explorer__rootsource-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.explorer__rootsource-switch { flex: none; margin-left: auto; padding: 0; border: none; background: none; color: var(--c-accent); font: inherit; font-size: .76rem; text-decoration: underline; cursor: pointer; }
+.explorer__rootsource-switch { flex: none; margin-left: auto; padding: 0; border: none; background: none; color: var(--c-explorer-accent); font: inherit; font-size: .76rem; text-decoration: underline; cursor: pointer; }
 .explorer__rootsource-switch:disabled { color: var(--c-text-disabled); text-decoration: none; cursor: default; }
-.explorer__rootsource-switch:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 1px; }
+.explorer__rootsource-switch:focus-visible { outline: 2px solid var(--c-explorer-accent); outline-offset: 1px; }
 .explorer__preview { margin: .45rem; padding: .5rem .6rem; border: 1px solid var(--c-border-3); border-radius: .4rem; font-size: .78rem; color: var(--c-text-2); background: var(--c-surface-alt); display: grid; gap: .3rem; }
 .explorer__preview[hidden] { display: none; }
 .explorer__preview button { font: inherit; border: 1px solid var(--c-accent-mid); border-radius: .3rem; background: var(--c-surface); color: var(--c-accent); padding: .15rem .5rem; cursor: pointer; justify-self: start; }
@@ -418,6 +467,8 @@ body.explorer-resizing { cursor: col-resize; user-select: none; }
 .statusbar__item { white-space: nowrap; }
 .statusbar__save--dirty { color: var(--c-danger); font-weight: 600; }
 .statusbar__item--end { margin-left: auto; color: var(--c-text-muted); }
+#status-format:not([hidden]) { color: var(--c-text); font-weight: 600; }
+#status-format:not([hidden]) + .statusbar__item--end { margin-left: 0; }
 
 /* 中文：草稿恢复提示条（W-hrt-P14 F7 稿 4，定案⑥）——非模态、可忽略；位于编辑区上方的
    一条浅黄提示，两个动作按钮（恢复为主、丢弃为安静按钮）。
@@ -467,8 +518,8 @@ body.explorer-resizing { cursor: col-resize; user-select: none; }
 /* English: Multi-tab strip (draft 1, W-hrt-P4 F3) between header and options row; tabs carry a
    dirty ●, close ✕, active highlight and an overflow "more tabs" button; tab chips are
    keyboard-reachable (tabIndex + Enter/Space to switch). */
-.tabbar { display: flex; align-items: stretch; gap: .25rem; padding: .3rem .75rem 0; border-bottom: 1px solid var(--c-border-2); background: var(--c-strip-bg); min-height: 2.1rem; }
-.tab { position: relative; display: inline-flex; align-items: center; gap: .45rem; max-width: 14rem; padding: .4rem .65rem; border: 1px solid var(--c-border-2); border-bottom: none; border-radius: .4rem .4rem 0 0; color: var(--c-text-2); font-size: .85rem; background: var(--c-page-bg); cursor: pointer; }
+.tabbar { display: flex; align-items: stretch; gap: .25rem; padding: .3rem .75rem 0; border-bottom: 1px solid var(--c-border-2); background: var(--c-strip-bg); min-width: 0; min-height: 2.1rem; overflow-x: auto; }
+.tab { position: relative; display: inline-flex; flex: none; align-items: center; gap: .45rem; max-width: 14rem; padding: .4rem .65rem; border: 1px solid var(--c-border-2); border-bottom: none; border-radius: .4rem .4rem 0 0; color: var(--c-text-2); font-size: .85rem; background: var(--c-page-bg); cursor: pointer; }
 .tab:hover { background: var(--c-surface); }
 .tab--active { color: var(--c-text); font-weight: 600; background: var(--c-surface); border-color: var(--c-border); box-shadow: inset 0 -2px 0 var(--c-accent); }
 .tab:focus-visible { outline: 2px solid var(--c-accent); outline-offset: -2px; }
@@ -493,7 +544,7 @@ body.explorer-resizing { cursor: col-resize; user-select: none; }
    never overflows the strip. */
 .tab__edit { width: 7rem; max-width: 11rem; padding: 0 .2rem; border: 1px solid var(--c-accent); border-radius: .2rem; background: var(--c-surface); color: var(--c-text); font: inherit; font-size: .8rem; }
 .tab__edit:focus-visible { outline: 2px solid var(--c-accent); outline-offset: -2px; }
-.tabbar__overflow { margin-left: auto; align-self: center; padding: .3rem .6rem; color: var(--c-text-2); border: 1px solid var(--c-border-2); border-radius: .3rem; background: var(--c-surface); font-size: .8rem; cursor: pointer; }
+.tabbar__overflow { flex: none; margin-left: auto; align-self: center; padding: .3rem .6rem; color: var(--c-text-2); border: 1px solid var(--c-border-2); border-radius: .3rem; background: var(--c-surface); font-size: .8rem; white-space: nowrap; cursor: pointer; }
 .tab-overflow-menu { position: fixed; z-index: 45; top: 8rem; right: 1rem; display: grid; min-width: 12rem; border: 1px solid var(--c-border); border-radius: .45rem; background: var(--c-surface); box-shadow: 0 12px 32px rgb(21 32 43 / 22%); padding: .25rem; }
 .tab-overflow-menu button { text-align: left; font: inherit; font-size: .85rem; padding: .4rem .6rem; border: none; background: transparent; border-radius: .3rem; cursor: pointer; color: var(--c-text); }
 .tab-overflow-menu button:hover { background: var(--c-hover); }

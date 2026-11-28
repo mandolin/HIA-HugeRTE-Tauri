@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import mainSource from "./main.ts?raw";
 import documentSource from "./document.ts?raw";
 import explorerManagementSource from "./ui/explorer-management.ts?raw";
+import plainTextViewSource from "./ui/plain-text-view.ts?raw";
+import markdownPreviewSource from "./markdown/preview.ts?raw";
 import { enDictionary, t, tf } from "./ui/strings";
 
 /**
@@ -43,7 +45,7 @@ function extractKeys(source: string): string[] {
 
 describe("i18n 字典覆盖（W-hrt-P15）", () => {
   const en = enDictionary();
-  const keys = [...extractKeys(mainSource), ...extractKeys(documentSource), ...extractKeys(explorerManagementSource)];
+  const keys = [mainSource, documentSource, explorerManagementSource, plainTextViewSource, markdownPreviewSource].flatMap(extractKeys);
 
   it("每个使用的键都有英译（缺失即英文界面回退中文）", () => {
     const missing = keys.filter((key) => en[key] === undefined);
