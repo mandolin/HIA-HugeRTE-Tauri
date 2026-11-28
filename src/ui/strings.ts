@@ -288,6 +288,22 @@ const EN: Record<string, string> = {
   "{label}（需先打开文档）": "{label} (open a document first)",
   "请先打开或保存一个文档，再插入图片。": "Open or save a document before inserting an image.",
   "已插入图片 {name}（{relativePath}）": "Image inserted: {name} ({relativePath})",
+  // 中文：全局搜索范围与结果（W-hrt-P18）。「工作目录」沿用 P17 的既有键。
+  // English: Global search scope and results (W-hrt-P18). "工作目录" reuses the existing P17 key.
+  "在工作目录的全部文档中查找…": "Search every document in the working folder…",
+  // 中文：占位符键「在所有打开的文档中查找…」已在既有字典（第 77 行附近），不重复登记。
+  // English: The placeholder key "在所有打开的文档中查找…" already exists in the dictionary (near
+  //          line 77); do not re-register it.
+  "输入关键字，在工作目录的全部文档中查找": "Type a keyword to search every document in the working folder",
+  "打开的标签页": "Open tabs",
+  "搜索范围": "Search scope",
+  "尚未设定工作目录。在资源树头部「设定工作目录…」后，可搜索其中所有文档。": "No working folder is set. Use \"Set working folder…\" in the tree header, then search every document inside it.",
+  "{count} 个二进制": "{count} binary",
+  "{count} 个超大": "{count} oversize",
+  "{count} 个非 UTF-8": "{count} non-UTF-8",
+  "未找到命中（已扫描 {scanned} 个文档；跳过 {skips}）": "No matches ({scanned} documents scanned; skipped: {skips})",
+  "结果已达上限，请换更具体的关键字": "Result cap reached — try a more specific keyword",
+  "已打开并定位第 {line} 行（源码行号）": "Opened and revealed line {line} (source coordinates)",
   "打开失败：{error}": "Failed to open: {error}",
   "无法打开文件：{error}": "Cannot open the file: {error}",
   "已新建文档": "New document created",

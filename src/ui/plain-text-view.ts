@@ -146,6 +146,25 @@ export class PlainTextView {
     document.execCommand(command);
   }
 
+  /**
+   * @lang zh-CN
+   * 把指定行滚入视野并选中该行（全局搜索跳转的纯文本侧）。行号按 LF 投影计——换行形式的
+   * 投影不改变行数（CRLF→LF），因此磁盘扫描的行号在此直接可用。
+   * @lang en
+   * Scroll the given line into view and select it (the plain-text side of global-search jumps).
+   * Line numbers count the LF projection — projecting line endings never changes the line count
+   * (CRLF→LF), so on-disk scan line numbers apply here directly.
+   */
+  revealLine(line: number): void {
+    if (this.root.hidden || this.input.hidden) return;
+    const lines = this.input.value.split("\n");
+    const target = Math.max(1, Math.min(line, lines.length));
+    let offset = 0;
+    for (let index = 0; index < target - 1; index += 1) offset += lines[index].length + 1;
+    this.input.focus();
+    this.input.setSelectionRange(offset, offset + lines[target - 1].length);
+  }
+
   /** @lang zh-CN 复用用户编辑字号，预览按同一基准排版。 / @lang en Use the configured editor size as the base for both panes. */
   setFontSize(size: string): void { this.root.style.setProperty("--plain-text-size", size); }
 

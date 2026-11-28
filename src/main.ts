@@ -24,7 +24,7 @@ import { PlainTextView } from "./ui/plain-text-view";
 // 中文：格式判定走单一事实源（W-hrt-P21）。当前仅用于打开闸门；编辑器分流接线后承担主判定。
 // English: Format detection goes through the single source of truth (W-hrt-P21). Today it only feeds
 //          the open gate; once editor routing lands it carries the main decision.
-import { usesRichTextEditor } from "./document-format";
+import { getDocumentFormat, usesRichTextEditor } from "./document-format";
 // 中文：资源树管理 UI 的纯函数与常量（W-hrt-P17）。交互函数留在本文件（需要外壳状态），
 //       可测的逻辑（菜单项构造、行内命名输入、已打开拦截）集中在该模块。
 // English: Pure functions and constants for the explorer management UI (W-hrt-P17). Interactive
@@ -97,6 +97,12 @@ app.innerHTML = `
             <div id="explorer-pane-search" class="explorer__pane explorer__pane--stack" data-pane="search" hidden>
               <div class="explorer__search-bar">
                 <input id="explorer-search-input" class="explorer__search-input" type="search" placeholder="在所有打开的文档中查找…" aria-label="在所有打开的文档中查找" />
+                <!-- 中文：搜索范围分段切换（W-hrt-P18 原型 §①）——由 renderSearchScopes() 构建；
+                     持久化键 hia-hugerte.search-scope（契约 §5 增量）。 -->
+                <!-- English: The search-scope segmented control (W-hrt-P18 prototype §1), built by
+                     renderSearchScopes(); persisted under hia-hugerte.search-scope (contract §5
+                     addition). -->
+                <div id="explorer-search-scopes" class="explorer__search-scopes" role="radiogroup"></div>
               </div>
               <div id="explorer-search-results" class="explorer__search-results"></div>
             </div>
@@ -4050,16 +4056,43 @@ const SEARCH_MAX_HITS_PER_FILE = 20;
  */
 function runSidebarSearch(): void {
   explorerSearchResults.textContent = "";
+  renderSearchScopes();
   const rich = activeUsesRichText();
-  explorerSearchInput.hidden = !rich;
+  // 中文：磁盘范围的输入框恒可用（搜索不依赖活动文档格式）；标签页范围维持现状
+  // ——非 HTML 活动文档时隐藏（跨 Tab 扫描只覆盖 HTML）。
+  // English: The on-disk scope keeps the input always available (searching never depends on the
+  //       active document's format); the tabs scope keeps the status quo — the input hides when the
+  //       active document is not HTML (cross-tab scanning covers HTML only).
+  explorerSearchInput.hidden = searchScope !== "workspace" && !rich;
+  if (searchScope === "workspace") {
+    explorerSearchInput.placeholder = t("在工作目录的全部文档中查找…");
+  } else {
+    explorerSearchInput.placeholder = t("在所有打开的文档中查找…");
+  }
   const query = explorerSearchInput.value;
   // 中文：空查询显示引导文案（不显示"未找到"，避免误解为搜索无果）。
   // English: A blank query shows the guidance text (not "no results", which would imply a real
   //          search came up empty).
-  if (!rich || query.trim().length === 0) {
+  if (query.trim().length === 0) {
     const hint = document.createElement("div");
     hint.className = "explorer__search-empty";
-    hint.textContent = rich ? t("输入关键字，在所有打开的 HTML 文档中查找") : t("当前格式暂不支持搜索。");
+    hint.textContent = searchScope === "workspace"
+      ? t("输入关键字，在工作目录的全部文档中查找")
+      : rich ? t("输入关键字，在所有打开的 HTML 文档中查找") : t("当前格式暂不支持搜索。");
+    explorerSearchResults.appendChild(hint);
+    return;
+  }
+  if (searchScope === "workspace") {
+    // 中文：磁盘范围走防抖异步——Rust 流式扫描 + 有界结果，前端不持有任何全文。
+    // English: The on-disk scope runs debounced and async — Rust streams the scan and returns
+    //          bounded results; the frontend never holds any raw text.
+    scheduleGlobalSearch(query);
+    return;
+  }
+  if (!rich) {
+    const hint = document.createElement("div");
+    hint.className = "explorer__search-empty";
+    hint.textContent = t("当前格式暂不支持搜索。");
     explorerSearchResults.appendChild(hint);
     return;
   }
@@ -4125,6 +4158,246 @@ function runSidebarSearch(): void {
     empty.textContent = t("未找到命中");
     explorerSearchResults.appendChild(empty);
   }
+}
+
+// ===== 搜索范围与磁盘检索（W-hrt-P18，ADR-0009） =====
+//
+// 中文：范围 = 「打开的标签页」（前端内存扫描，现状）与「工作目录」（Rust 流式扫描，新增）。
+//       两种范围的结果同构（同一分组/行号/上下文形状），点击跳转各走对应编辑面。
+// English: Scope = "open tabs" (the existing in-memory scan) and "working folder" (the new streamed
+//       Rust scan). Both scopes yield isomorphic results (same group/line/context shape), and a click
+//       jumps through the matching editing surface.
+
+/** @lang zh-CN Rust `search_documents` 返回的分组形状（serde camelCase 对齐）。 / @lang en The group shape returned by Rust's `search_documents` (serde camelCase aligned). */
+interface GlobalSearchGroup {
+  /** @lang zh-CN 命中文件的绝对路径（供打开跳转）。 / @lang en The hit file's absolute path (for open-and-jump). */
+  path: string;
+  /** @lang zh-CN 相对扫描根的展示路径。 / @lang en Display path relative to the scan root. */
+  relativePath: string;
+  /** @lang zh-CN 命中行数（含被截断的部分）。 / @lang en The hit-line count (including truncated ones). */
+  hitCount: number;
+  /** @lang zh-CN 该文件命中超出单文件上限。 / @lang en Whether this file's hits exceeded its per-file cap. */
+  truncated: boolean;
+  /** @lang zh-CN 命中列表。 / @lang en The hit list. */
+  hits: Array<{ line: number; before: string; match: string; after: string }>;
+}
+
+/** @lang zh-CN 整次扫描结果（计数供空态解释"为什么没搜到"）。 / @lang en The whole scan outcome (the counters explain "why nothing matched" in the empty state). */
+interface SearchOutcome {
+  groups: GlobalSearchGroup[];
+  scannedFiles: number;
+  skippedBinary: number;
+  skippedSize: number;
+  skippedEncoding: number;
+  truncated: boolean;
+}
+
+/** @lang zh-CN 搜索范围持久化键（契约 §5 增量；值 = tabs / workspace）。 / @lang en Persistence key for the search scope (a contract §5 addition; values = tabs / workspace). */
+const SEARCH_SCOPE_KEY = "hia-hugerte.search-scope";
+
+/** @lang zh-CN 当前搜索范围（持久化；非法值回落 tabs——现状行为优先）。 / @lang en The current search scope (persisted; invalid values fall back to tabs — the status quo wins). */
+let searchScope: "tabs" | "workspace" = (() => {
+  const stored = localStorage.getItem(SEARCH_SCOPE_KEY);
+  return stored === "workspace" ? "workspace" : "tabs";
+})();
+
+/** @lang zh-CN 在途磁盘搜索的序号——新查询使旧响应作废（防抖之外的竞态保险）。 / @lang en Sequence for in-flight disk searches — a new query invalidates older responses (a race guard beyond debouncing). */
+let globalSearchSequence = 0;
+
+/** @lang zh-CN 磁盘搜索防抖计时器。 / @lang en Debounce timer for the disk search. */
+let globalSearchTimer: number | null = null;
+
+/**
+ * @lang zh-CN
+ * 渲染范围分段控件（原型 §①：不加第四侧栏态）。每次搜索刷新时重建——文案随界面语言更新，
+ * 且不触碰输入框（焦点不丢）。
+ * @lang en
+ * Render the scope segmented control (prototype §1: no fourth sidebar mode). Rebuilt on every search
+ * refresh so the copy follows the interface language, without touching the input (focus is kept).
+ */
+function renderSearchScopes(): void {
+  const host = requiredElement<HTMLElement>("#explorer-search-scopes");
+  host.textContent = "";
+  host.setAttribute("aria-label", t("搜索范围"));
+  for (const scope of ["tabs", "workspace"] as const) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `explorer__search-scope${searchScope === scope ? " explorer__search-scope--active" : ""}`;
+    button.setAttribute("role", "radio");
+    button.setAttribute("aria-checked", String(searchScope === scope));
+    button.textContent = scope === "tabs" ? t("打开的标签页") : t("工作目录");
+    button.addEventListener("click", () => {
+      if (searchScope === scope) return;
+      searchScope = scope;
+      localStorage.setItem(SEARCH_SCOPE_KEY, searchScope);
+      // 中文：切换范围即以当前查询重跑——用户点「工作目录」的预期是立刻看到磁盘结果。
+      // English: Switching the scope re-runs with the current query — clicking "working folder"
+      //          means the user expects on-disk results right away.
+      runSidebarSearch();
+    });
+    host.appendChild(button);
+  }
+}
+
+/**
+ * @lang zh-CN
+ * 磁盘范围搜索：确定扫描根（工作目录优先，回退活动文档目录）、防抖 250ms 后调 Rust，
+ * 序号比对保证只渲染最新一次的结果。
+ * @lang en
+ * On-disk search: resolve the scan root (working folder first, falling back to the active document's
+ * directory), debounce 250 ms, then call Rust; sequence comparison ensures only the latest result
+ * renders.
+ */
+function scheduleGlobalSearch(query: string): void {
+  const sequence = ++globalSearchSequence;
+  const activeBaseDir = state().baseDir;
+  const root = workingDirectoryPath !== "" ? workingDirectoryPath : (activeBaseDir === null || activeBaseDir === "" ? "" : normalizeWindowsPath(activeBaseDir));
+  if (root === "") {
+    // 中文：两个来源都为空（无工作目录且无文档）——给去路而不是报错（ADR-0004 失效语义）。
+    // English: Both sources empty (no working folder and no document) — offer a way out instead of an
+    //          error (ADR-0004 invalidation semantics).
+    const hint = document.createElement("div");
+    hint.className = "explorer__search-empty";
+    hint.textContent = t("尚未设定工作目录。在资源树头部「设定工作目录…」后，可搜索其中所有文档。");
+    explorerSearchResults.appendChild(hint);
+    return;
+  }
+  if (globalSearchTimer !== null) window.clearTimeout(globalSearchTimer);
+  globalSearchTimer = window.setTimeout(() => {
+    globalSearchTimer = null;
+    const trimmed = query.trim();
+    void invoke<SearchOutcome>("search_documents", { root, query: trimmed })
+      .then((outcome) => {
+        // 中文：序号过期（用户又改了查询）→ 丢弃，绝不覆盖新结果。
+        // English: A stale sequence (the query changed again) → discard; never overwrite newer results.
+        if (sequence !== globalSearchSequence) return;
+        renderGlobalSearchOutcome(outcome, trimmed);
+      })
+      .catch((error) => {
+        if (sequence !== globalSearchSequence) return;
+        setStatus(formatError(error));
+      });
+  }, 250);
+}
+
+/**
+ * @lang zh-CN
+ * 渲染磁盘搜索结果：分组形状与跨 Tab 搜索一致（组头 = 相对路径 + 行数；未打开的文件带 📄），
+ * 点击 = 打开该文件并按格式定位（md/txt 选中行；HTML 切并排源码视图定位）。
+ * @lang en
+ * Render on-disk results: the group shape matches cross-tab search (head = relative path + line
+ * count; unopened files carry 📄), and a click opens the file and reveals per format (md/txt selects
+ * the line; HTML switches to the side-by-side source view).
+ */
+function renderGlobalSearchOutcome(outcome: SearchOutcome, query: string): void {
+  explorerSearchResults.textContent = "";
+  if (outcome.groups.length === 0) {
+    const hint = document.createElement("div");
+    hint.className = "explorer__search-empty";
+    // 中文：把跳过计数写进空态——用户能知道"为什么没搜到"（比如全是二进制）而不是只看到"无"。
+    // English: Surface the skip counters in the empty state — the user learns "why nothing matched"
+    //          (e.g. everything was binary) instead of a bare "none".
+    const skips: string[] = [];
+    if (outcome.skippedBinary > 0) skips.push(tf("{count} 个二进制", { count: outcome.skippedBinary }));
+    if (outcome.skippedSize > 0) skips.push(tf("{count} 个超大", { count: outcome.skippedSize }));
+    if (outcome.skippedEncoding > 0) skips.push(tf("{count} 个非 UTF-8", { count: outcome.skippedEncoding }));
+    hint.textContent = skips.length > 0
+      ? tf("未找到命中（已扫描 {scanned} 个文档；跳过 {skips}）", { scanned: outcome.scannedFiles, skips: skips.join("、") })
+      : t("未找到命中");
+    explorerSearchResults.appendChild(hint);
+    return;
+  }
+  let renderedLines = 0;
+  for (const group of outcome.groups) {
+    renderedLines += group.hitCount;    const opened = tabs.some((tab) => tab.document.path !== null && normalizeWindowsPath(tab.document.path) === normalizeWindowsPath(group.path));
+    const element = document.createElement("div");
+    element.className = "explorer__search-group";
+    const head = document.createElement("div");
+    head.className = "explorer__search-group-head";
+    const name = document.createElement("span");
+    name.className = "explorer__search-group-name";
+    name.textContent = `${opened ? "● " : "📄 "}${group.relativePath}`;
+    name.title = group.path;
+    const count = document.createElement("span");
+    count.className = "explorer__search-group-count";
+    count.textContent = group.truncated ? tf("{hits}+ 行", { hits: group.hitCount }) : tf("{hits} 行", { hits: group.hitCount });
+    head.append(name, count);
+    element.appendChild(head);
+    for (const hit of group.hits) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "explorer__search-hit";
+      const lineBadge = document.createElement("span");
+      lineBadge.className = "explorer__search-line";
+      lineBadge.textContent = String(hit.line);
+      const snippet = document.createElement("span");
+      snippet.className = "explorer__search-snippet";
+      // 中文：三段 textContent/mark 拼装——文档内容永不当标记注入（与跨 Tab 搜索同纪律）。
+      // English: Three text-bearing parts (textContent/mark) — document content is never injected as
+      //          markup (the same discipline as cross-tab search).
+      if (hit.before) snippet.appendChild(document.createTextNode(hit.before));
+      const mark = document.createElement("mark");
+      mark.textContent = hit.match;
+      snippet.appendChild(mark);
+      if (hit.after) snippet.appendChild(document.createTextNode(hit.after));
+      row.append(lineBadge, snippet);
+      row.addEventListener("click", () => { void revealGlobalHit(group.path, hit.line, query); });
+      element.appendChild(row);
+    }
+    if (group.truncated) {
+      const more = document.createElement("div");
+      more.className = "explorer__search-more";
+      more.textContent = tf("仅显示前 {max} 行命中", { max: 50 });
+      element.appendChild(more);
+    }
+    explorerSearchResults.appendChild(element);
+  }
+  if (outcome.truncated) {
+    const notice = document.createElement("div");
+    notice.className = "explorer__search-more";
+    notice.textContent = t("结果已达上限，请换更具体的关键字");
+    explorerSearchResults.appendChild(notice);
+  }
+}
+
+/**
+ * @lang zh-CN
+ * 打开命中的文件并定位到行（跳转语义 = 原型 §③ 定案）：
+ * - md/txt：纯文本面 `revealLine`——滚动到行并选中（行号即投影行号）；
+ * - html：**方案甲**——自动切并排源码视图并在源码栏定位该行（行号即源码坐标）。
+ * 打开失败（文件已被删）给状态提示而非静默。
+ * @lang en
+ * Open the hit file and reveal the line (jump semantics per prototype §3):
+ * - md/txt: the plain-text `revealLine` — scroll and select (the line number is the projection's);
+ * - html: **option A** — switch to the side-by-side source view and reveal the line in the source
+ *   pane (the line number is a source coordinate).
+ * A failed open (file deleted meanwhile) reports in the status line instead of failing silently.
+ */
+async function revealGlobalHit(path: string, line: number, query: string): Promise<void> {
+  const format = getDocumentFormat(path) ?? "html";
+  try {
+    await openFromPath(path);
+  } catch (error) {
+    setStatus(formatError(error));
+    return;
+  }
+  if (usesRichTextEditor(format)) {
+    // 中文：方案甲——切并排源码视图（持久化，与设置面板同一入口），随后在源码栏定位行。
+    // English: Option A — switch to the side-by-side source view (persisted, same entry as the
+    //          settings panel), then reveal the line in the source pane.
+    await setSourceViewMode("split");
+    const lines = sourceTextarea.value.split("\n");
+    const target = Math.max(1, Math.min(line, lines.length));
+    let offset = 0;
+    for (let index = 0; index < target - 1; index += 1) offset += lines[index].length + 1;
+    sourceTextarea.focus();
+    sourceTextarea.setSelectionRange(offset, offset + (lines[target - 1]?.length ?? 0));
+    setStatus(tf("已打开并定位第 {line} 行（源码行号）", { line }));
+    return;
+  }
+  plainText.revealLine(line);
+  setStatus(tf("已定位第 {line} 行命中（源码行号）", { line }));
+  void query;
 }
 
 /**

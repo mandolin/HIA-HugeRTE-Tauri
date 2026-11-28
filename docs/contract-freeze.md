@@ -94,6 +94,7 @@ Interface preferences persist in the WebView profile (`localStorage`) under thes
 | `hia-hugerte.font-stack` | Font stack (`system` default / `hia`) |
 | `hia-hugerte.working-directory` | Working directory path (empty/absent = unset). Added in `2.0.0`; a new key, never a repurposed one |
 | `hia-hugerte.markdown-split` | Source pane width as a percentage in side-by-side Markdown view. Added in `2.0.0`. |
+| `hia-hugerte.search-scope` | Sidebar search scope (`tabs` default / `workspace`). Added in `2.0.0`. |
 
 **Evidence** — `src/contract-freeze.test.ts` locks the keys used by `src/main.ts`, `src/ui/themes.ts`, `src/ui/strings.ts` and `src/ui/plain-text-view.ts`.
 

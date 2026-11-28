@@ -47,7 +47,10 @@ describe("契约冻结：界面状态键（docs/contract-freeze.md §5）", () =
     // English: Added by W-hrt-P17 (2.0.0) — the working-directory path. An additive key, outside the
     //          1.0.x promise.
     "hia-hugerte.working-directory",
-    "hia-hugerte.markdown-split"
+    "hia-hugerte.markdown-split",
+    // 中文：W-hrt-P18 新增（2.0.0）——侧栏搜索范围（tabs / workspace）。
+    // English: Added by W-hrt-P18 (2.0.0) — the sidebar search scope (tabs / workspace).
+    "hia-hugerte.search-scope"
   ];
 
   it.each(frozenKeys)("冻结键仍被使用：%s", (key) => {

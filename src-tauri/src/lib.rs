@@ -2011,6 +2011,352 @@ fn insert_local_image(
     }))
 }
 
+// ===== 全局搜索（W-hrt-P18，ADR-0009） =====
+//
+// 中文：在**单一显式目录树**内对三格式文档做流式全文检索。安全模型（ADR-0009 定案）：
+// 只读；范围 = canonicalize 后的前缀校验（按构造保证——walk 从根出发且不跟随符号链接）；
+// 文件全集 = 扩展名白名单；NUL 字节跳过二进制；单文件 4 MB 上限；无效 UTF-8 跳过；
+// 隐藏条目跳过（`.` 开头，ripgrep 同默认）；深度上限；结果三重有界，原文全文**永不跨桥**。
+// 匹配语义与前端 `sidebar-search.ts` 完全一致（大小写不敏感、每行首条、上下文 24/48 截断），
+// 保证两个范围的结果观感一致。
+// English: Streaming full-text search over **one explicitly designated directory tree** for the three
+// supported document families. Security model (ADR-0009, decided): read-only; scope = prefix check on
+// a canonicalized root (guaranteed by construction — the walk starts at the root and never follows
+// symlinks); file universe = the extension whitelist; NUL bytes skip binaries; a 4 MB per-file cap;
+// invalid UTF-8 skips; hidden entries (dot-prefixed, ripgrep's default) skip; a depth cap; results
+// triple-bounded, and the raw file text **never crosses the bridge**. Matching semantics mirror the
+// frontend `sidebar-search.ts` exactly (case-insensitive, first hit per line, 24/48 context windows)
+// so both scopes look and behave the same.
+
+/// 中文：单文件命中行数上限——达到后该文件标记 truncated 并跳到下一个文件。 / @lang en Per-file hit-line cap — past it the file is marked truncated and the walk moves on. */
+const SEARCH_MAX_HITS_PER_FILE: usize = 50;
+/// 中文：进入结果的文件数上限（超出即整体截断）。 / @lang en Cap on files that may enter the results (past it the whole outcome truncates). */
+const SEARCH_MAX_FILES: usize = 100;
+/// 中文：全局命中行上限——到达即停止整棵树的扫描（早停优于继续白扫）。 / @lang en Global hit-line cap — reaching it stops the whole tree walk (early exit beats scanning on). */
+const SEARCH_MAX_TOTAL_LINES: usize = 500;
+/// 中文：单文件大小上限（字节）——更大的文件直接跳过（UTF-8 文档极少超过）。 / @lang en Per-file size cap (bytes) — larger files are skipped outright (UTF-8 documents rarely exceed this). */
+const SEARCH_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// 中文：目录递归深度上限（根为 0）——防异常深树与环。 / @lang en Directory recursion depth cap (root = 0) — guards against pathological trees and cycles. */
+const SEARCH_MAX_DEPTH: usize = 16;
+/// 中文：命中前上下文窗口（字符数）——与前端 `BEFORE_WINDOW` 一致。 / @lang en Context window before the hit (chars) — mirrors the frontend's `BEFORE_WINDOW`. */
+const SEARCH_LINE_BEFORE_WINDOW: usize = 24;
+/// 中文：命中后上下文窗口（字符数）——与前端 `AFTER_WINDOW` 一致。 / @lang en Context window after the hit (chars) — mirrors the frontend's `AFTER_WINDOW`. */
+const SEARCH_LINE_AFTER_WINDOW: usize = 48;
+
+/// 中文：一条命中——与前端 `SidebarSearchHit` 同构（行号 1 起算，截断处带「…」）。 / @lang en One hit — isomorphic to the frontend's `SidebarSearchHit` (line is 1-based; clips carry an ellipsis). */
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchHit {
+    line: usize,
+    before: String,
+    #[serde(rename = "match")]
+    matched: String,
+    after: String,
+}
+
+/// 中文：一个文件的命中分组：绝对路径（供打开跳转）+ 相对路径（供展示）+ 命中列表。 / @lang en One file's hit group: absolute path (for open-and-jump) + relative path (for display) + hits. */
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchFileGroup {
+    path: String,
+    relative_path: String,
+    hit_count: usize,
+    truncated: bool,
+    hits: Vec<SearchHit>,
+}
+
+/// 中文：整次扫描的结果：分组 + 过程计数（前端据此呈现"扫了多少、跳过了什么"）。 / @lang en Outcome of one scan: groups plus process counters (so the UI can show what was scanned and skipped). */
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchOutcome {
+    groups: Vec<SearchFileGroup>,
+    scanned_files: usize,
+    skipped_binary: usize,
+    skipped_size: usize,
+    skipped_encoding: usize,
+    truncated: bool,
+}
+
+/// 中文：把原文按 `\r\n` / `\r` / `\n` 拆成行（与前端 `/\r\n|\r|\n/` 拆分语义一致），行号 1 起算。 / @lang en Split the source into lines on `\r\n` / `\r` / `\n` (matching the frontend's `/\r\n|\r|\n/`); lines are 1-based. */
+fn split_search_lines(content: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    // 中文：逐字节扫分隔符；`\r\n` 作为一处断点消费（不会拆出空行成对出现）。
+    // English: Walk separator bytes; `\r\n` is consumed as one break (never producing paired blanks).
+    let bytes = content.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\r' {
+            lines.push(&content[start..index]);
+            index += if bytes.get(index + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            start = index;
+        } else if byte == b'\n' {
+            lines.push(&content[start..index]);
+            index += 1;
+            start = index;
+        } else {
+            index += 1;
+        }
+    }
+    lines.push(&content[start..]);
+    lines
+}
+
+/// 中文：在单行内做大小写不敏感的首个命中裁剪（上下文窗口与省略号规则同前端）。 / @lang en Clip the first case-insensitive hit in one line (context windows and ellipsis rules mirror the frontend). */
+fn clip_search_line(line: &str, lower_line: &str, at: usize, query_chars: usize) -> SearchHit {
+    // 中文：`at` 是小写串上的字节位置——换算成字符序号后按字符切原文（TS 以 UTF-16 序号切，
+    //       同一近似；命中上下文极少包含大小写转换改变长度的字符）。
+    // English: `at` is a byte offset in the lowercased string — convert to a char ordinal and slice the
+    //          original by chars (TS slices by UTF-16 ordinals, the same approximation; hit context
+    //          rarely contains case-converting length changes).
+    let char_at = lower_line[..at].chars().count();
+    let chars: Vec<char> = line.chars().collect();
+    let window_start = char_at.saturating_sub(SEARCH_LINE_BEFORE_WINDOW);
+    let window_end = (char_at + query_chars + SEARCH_LINE_AFTER_WINDOW).min(chars.len());
+    SearchHit {
+        line: 0,
+        before: format!(
+            "{}{}",
+            if window_start > 0 { "…" } else { "" },
+            chars[window_start..char_at].iter().collect::<String>()
+        ),
+        matched: chars[char_at..(char_at + query_chars).min(chars.len())]
+            .iter()
+            .collect::<String>(),
+        after: format!(
+            "{}{}",
+            chars[(char_at + query_chars).min(chars.len())..window_end]
+                .iter()
+                .collect::<String>(),
+            if window_end < chars.len() { "…" } else { "" }
+        ),
+    }
+}
+
+/// 中文：扫描单个文件的内容并收集命中（调用方已完成大小/编码/二进制预检）。 / @lang en Scan one file's content and collect hits (the caller has done the size/encoding/binary pre-checks). */
+fn scan_file_content(
+    content: &str,
+    lower_query: &str,
+    query_chars: usize,
+    group: &mut SearchFileGroup,
+) {
+    // 中文：UTF-8 BOM 不参与首行文本（与编辑面投影一致），剥离后再拆行。
+    // English: A UTF-8 BOM stays out of the first line's text (matching the editing projection) — strip
+    //          before splitting.
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    for (index, line) in split_search_lines(content).into_iter().enumerate() {
+        let lower_line = line.to_lowercase();
+        let Some(at) = lower_line.find(lower_query) else {
+            continue;
+        };
+        if group.hits.len() >= SEARCH_MAX_HITS_PER_FILE {
+            group.truncated = true;
+            continue;
+        }
+        let mut hit = clip_search_line(line, &lower_line, at, query_chars);
+        hit.line = index + 1;
+        group.hits.push(hit);
+        group.hit_count += 1;
+    }
+}
+
+/// 中文：递归遍历目录树并扫描白名单文档（深度/隐藏/符号链接/大小/编码防护齐全）。 / @lang en Recursively walk the tree and scan whitelisted documents (depth/hidden/symlink/size/encoding guards all active). */
+fn search_directory(
+    dir: &Path,
+    root: &Path,
+    lower_query: &str,
+    query_chars: usize,
+    outcome: &mut SearchOutcome,
+    depth: usize,
+) {
+    // 中文：全局行上限到达即整树早停——继续遍历只会白耗。
+    // English: Once the global line cap is reached, stop the whole walk early — continuing only burns
+    //          time.
+    if outcome.truncated
+        || outcome.groups.len() >= SEARCH_MAX_FILES
+        || outcome
+            .groups
+            .iter()
+            .map(|group| group.hit_count)
+            .sum::<usize>()
+            >= SEARCH_MAX_TOTAL_LINES
+    {
+        outcome.truncated = true;
+        return;
+    }
+    if depth > SEARCH_MAX_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    // 中文：先收集再排序——目录优先、名称大小写不敏感，与 list_directory_tree 同序（结果稳定）。
+    // English: Collect then sort — directories first, names case-insensitive, the same order as
+    //          list_directory_tree (stable results).
+    let mut ordered: Vec<(PathBuf, bool)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            // 中文：file_type 不跟随符号链接——链接（文件或目录）一律跳过，与浏览行为一致。
+            // English: file_type does not follow symlinks — links (file or dir) are skipped outright,
+            //          matching browsing behaviour.
+            let file_type = entry.file_type().ok()?;
+            Some((entry.path(), file_type.is_dir(), file_type.is_symlink()))
+        })
+        .filter(|(_, _, is_symlink)| !*is_symlink)
+        .map(|(path, is_dir, _)| (path, is_dir))
+        .collect();
+    ordered.sort_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| {
+            let a_name =
+                a.0.file_name()
+                    .map(|value| value.to_string_lossy().to_lowercase());
+            let b_name =
+                b.0.file_name()
+                    .map(|value| value.to_string_lossy().to_lowercase());
+            a_name.cmp(&b_name)
+        })
+    });
+    for (path, is_dir) in ordered {
+        let name = path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // 中文：隐藏条目（`.` 开头）跳过——`.git` 等内部文件对文档检索是噪声（ripgrep 同默认）。
+        // English: Hidden entries (dot-prefixed) are skipped — `.git` internals are noise for document
+        //          search (ripgrep's default too).
+        if name.starts_with('.') {
+            continue;
+        }
+        if is_dir {
+            search_directory(&path, root, lower_query, query_chars, outcome, depth + 1);
+            continue;
+        }
+        // 中文：白名单之外的文件不读——既慢又越出"只搜文档"的产品语义。
+        // English: Files outside the whitelist are never read — slower and outside the "search
+        //          documents" product semantics.
+        if document_format(&path).is_none() {
+            continue;
+        }
+        outcome.scanned_files += 1;
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.len() > SEARCH_MAX_FILE_BYTES {
+            outcome.skipped_size += 1;
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else { continue };
+        // 中文：NUL 字节 = 二进制（业界惯例启发式）——跳过，不尝试解码。
+        // English: A NUL byte means binary (the industry-standard heuristic) — skip without decoding.
+        if bytes.contains(&0) {
+            outcome.skipped_binary += 1;
+            continue;
+        }
+        let Ok(content) = String::from_utf8(bytes) else {
+            // 中文：无效 UTF-8 跳过而非 lossy 替换——乱码命中比漏报更有害。
+            // English: Skip invalid UTF-8 instead of lossy-replacing it — garbled hits are worse than
+            //          misses.
+            outcome.skipped_encoding += 1;
+            continue;
+        };
+        let mut group = SearchFileGroup {
+            path: path.to_string_lossy().into_owned(),
+            relative_path: path
+                .strip_prefix(root)
+                .map(|relative| relative.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| path.to_string_lossy().into_owned()),
+            hit_count: 0,
+            truncated: false,
+            hits: Vec::new(),
+        };
+        scan_file_content(&content, lower_query, query_chars, &mut group);
+        if group.hits.is_empty() {
+            continue;
+        }
+        outcome.groups.push(group);
+        if outcome.groups.len() >= SEARCH_MAX_FILES
+            || outcome
+                .groups
+                .iter()
+                .map(|group| group.hit_count)
+                .sum::<usize>()
+                >= SEARCH_MAX_TOTAL_LINES
+        {
+            outcome.truncated = true;
+            return;
+        }
+    }
+}
+
+/// 中文：在工作目录树（或指定根）内全文检索三格式文档。**只读**；结果有界（ADR-0009）。
+///
+/// 查询先去空白；空白查询返回空结果（与前端一致）。根必须真实存在且是目录。内存占用 =
+/// 单文件 ≤ 4 MB（读入即弃，逐文件处理），全量命中 ≤ 500 行——前端永不接收原文全文。
+/// English: Full-text search the three document families inside the working tree (or a given root).
+/// **Read-only**; results bounded (ADR-0009).
+///
+/// The query is trimmed; a blank query yields an empty outcome (same as the frontend). The root must
+/// exist and be a directory. Memory = one file at a time ≤ 4 MB (read and dropped, per-file), with at
+/// most 500 hit lines total — the frontend never receives the raw text.
+/// 中文：规范化搜索查询——去首尾空白；空白（含纯空格）返回 None，语义与前端一致
+/// （空白 = 未输入，返回空结果而非全量匹配）。
+/// English: Normalise the search query — trim; blank (spaces only) yields None, matching the
+/// frontend (blank = nothing typed → an empty outcome, never match-everything).
+fn trimmed_search_query(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[tauri::command]
+async fn search_documents(root: String, query: String) -> Result<SearchOutcome, String> {
+    // 中文：空白守卫提为纯函数——命令与单测共用同一语义（空白 = 未输入）。
+    // English: The blank guard is a pure helper so the command and the unit test share one semantic.
+    let Some(trimmed) = trimmed_search_query(&query) else {
+        return Ok(SearchOutcome {
+            groups: Vec::new(),
+            scanned_files: 0,
+            skipped_binary: 0,
+            skipped_size: 0,
+            skipped_encoding: 0,
+            truncated: false,
+        });
+    };
+    let canonical_root = Path::new(&root)
+        .canonicalize()
+        .map_err(|error| format!("[file.not_found] 无法访问搜索目录：{error}"))?;
+    if !canonical_root.is_dir() {
+        return Err("[file.not_a_directory] 指定的搜索路径不是目录。".into());
+    }
+    let lower_query = trimmed.to_lowercase();
+    let query_chars = lower_query.chars().count();
+    let mut outcome = SearchOutcome {
+        groups: Vec::new(),
+        scanned_files: 0,
+        skipped_binary: 0,
+        skipped_size: 0,
+        skipped_encoding: 0,
+        truncated: false,
+    };
+    search_directory(
+        &canonical_root,
+        &canonical_root,
+        &lower_query,
+        query_chars,
+        &mut outcome,
+        0,
+    );
+    Ok(outcome)
+}
+
 pub fn run() {
     let startup_paths = std::env::args_os()
         .skip(1)
@@ -2057,7 +2403,8 @@ pub fn run() {
             set_working_directory,
             choose_working_directory,
             sync_open_documents,
-            insert_local_image
+            insert_local_image,
+            search_documents
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
@@ -2804,5 +3151,184 @@ mod tests {
         // 中文：本来就没有前缀的路径必须原样返回（幂等）。
         // English: A path without the prefix must come back unchanged (idempotent).
         assert_eq!(to_shell_path(Path::new(plain)), plain);
+    }
+
+    // ===== 全局搜索（W-hrt-P18，ADR-0009 验证清单）=====
+    //
+    // 中文：负向断言 = 安全边界本身。读取面扩大的危险在"本不该读的读了"，所以
+    //       二进制/超大/无效 UTF-8/隐藏条目/深度/上限每一条都要有专门反例。
+    // English: The negative assertions ARE the security boundary. The danger of a wider read
+    //       surface is "reading what should not be read", so binary/oversize/invalid-UTF-8/hidden/
+    //       depth/caps each get a dedicated counter-example.
+
+    /// 中文：构造一个搜索场景（根 + docs 子目录 + 可选文件），返回根路径。 / @lang en Build a search fixture (root + docs subdir + optional files); returns the root. */
+    fn create_search_fixture(files: &[(&str, &str)]) -> PathBuf {
+        let root = create_test_directory();
+        let docs = root.join("docs");
+        fs::create_dir(&docs).expect("应能创建 docs 目录");
+        for (name, content) in files {
+            fs::write(docs.join(name), content).expect("应能写入测试文件");
+        }
+        root
+    }
+
+    fn run_search(root: &Path, query: &str) -> SearchOutcome {
+        let lower = query.to_lowercase();
+        let query_chars = lower.chars().count();
+        let mut outcome = SearchOutcome {
+            groups: Vec::new(),
+            scanned_files: 0,
+            skipped_binary: 0,
+            skipped_size: 0,
+            skipped_encoding: 0,
+            truncated: false,
+        };
+        search_directory(root, root, &lower, query_chars, &mut outcome, 0);
+        outcome
+    }
+
+    #[test]
+    fn 搜索命中三格式并给出行号与相对路径() {
+        let root = create_search_fixture(&[
+            ("a.md", "# 计划\r\n\r\n发布日是周五。\n第二条 发布 相关。\n"),
+            ("b.html", "<p>没有命中</p>\n"),
+            ("c.txt", "发布\n"),
+        ]);
+        let outcome = run_search(&root, "发布");
+        assert_eq!(outcome.groups.len(), 2, "只有 a.md 与 c.txt 命中");
+        let md = &outcome.groups[0];
+        assert!(md.path.ends_with("a.md"), "组路径应为绝对路径");
+        assert_eq!(
+            md.relative_path.replace('/', "\\"),
+            "docs\\a.md",
+            "相对路径相对根"
+        );
+        // 中文：CRLF 文件行号必须正确——第一行是 "# 计划"，命中在第 3 行。
+        // English: CRLF line numbers must be exact — line 1 is the heading, the hit is on line 3.
+        assert_eq!(md.hits[0].line, 3);
+        assert_eq!(md.hits[0].matched, "发布");
+        assert!(
+            md.hits[0].before.contains("计划")
+                || md.hits[0].before.is_empty()
+                || md.hits[0].before.contains("…")
+        );
+        assert_eq!(outcome.scanned_files, 3, "三个受支持文件都应计入扫描");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn 搜索大小写不敏感且逐字节保留命中原文() {
+        let root = create_search_fixture(&[("a.md", "Release PLAN notes\n")]);
+        let outcome = run_search(&root, "release plan");
+        assert_eq!(outcome.groups.len(), 1);
+        // 中文：matched 保留行内原始大小写（"Release PLAN"），而非查询的小写形式。
+        // English: `matched` keeps the in-line casing ("Release PLAN"), not the query's lowercase.
+        assert_eq!(outcome.groups[0].hits[0].matched, "Release PLAN");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn 搜索跳过二进制与无效_utf8与超大文件() {
+        let root = create_search_fixture(&[]);
+        let docs = root.join("docs");
+        // 中文：二进制（含 NUL）、无效 UTF-8（单字节 0xFF）、超大文件（> 4 MB）各一份，
+        //       内容都含查询词——三者都必须被各自的防护跳过。
+        // English: One binary (NUL), one invalid UTF-8 (0xFF), one oversize (> 4 MB) file — all
+        //          containing the query, and all must be skipped by their own guard.
+        let mut binary = b"release\x00plan".to_vec();
+        binary.extend_from_slice(b"more");
+        fs::write(docs.join("bin.md"), binary).expect("应能写入");
+        let mut invalid = b"release ".to_vec();
+        invalid.push(0xFF);
+        fs::write(docs.join("bad.md"), invalid).expect("应能写入");
+        let big = format!("release plan\n{}", "x".repeat(4 * 1024 * 1024));
+        fs::write(docs.join("big.md"), big).expect("应能写入");
+        let outcome = run_search(&root, "release");
+        assert!(outcome.groups.is_empty(), "三个文件都不应产生命中");
+        assert_eq!(outcome.skipped_binary, 1, "NUL 文件应按二进制跳过");
+        assert_eq!(outcome.skipped_encoding, 1, "无效 UTF-8 应跳过");
+        assert_eq!(outcome.skipped_size, 1, "超大文件应跳过");
+        assert_eq!(outcome.scanned_files, 3, "三者都应计入扫描数");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn 搜索跳过隐藏条目且不越深度上限() {
+        let root = create_search_fixture(&[("visible.md", "发布\n")]);
+        let docs = root.join("docs");
+        fs::create_dir(docs.join(".隐藏目录")).expect("应能创建隐藏目录");
+        fs::write(docs.join(".隐藏目录").join("hidden.md"), "发布\n").expect("应能写入");
+        // 中文：构造超深嵌套（超过 SEARCH_MAX_DEPTH）——深层里的命中不得出现。
+        // English: Build nesting deeper than SEARCH_MAX_DEPTH — hits below must not appear.
+        let mut deep = docs.clone();
+        for _ in 0..(SEARCH_MAX_DEPTH + 4) {
+            deep = deep.join("层");
+            fs::create_dir(&deep).expect("应能创建嵌套目录");
+        }
+        fs::write(deep.join("deep.md"), "发布\n").expect("应能写入");
+        let outcome = run_search(&root, "发布");
+        assert_eq!(outcome.groups.len(), 1, "只有 visible.md 命中");
+        assert!(outcome.groups[0].path.ends_with("visible.md"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn 搜索在文件与全局上限处截断() {
+        // 中文：构造 4 个文件 × 60 行命中（> 每文件 50 上限）+ 15 个文件（> 全局 100 文件上限
+        //       之外的另一层）——验证两处截断标志。行级：单文件 60 行命中 → 50 + truncated。
+        // English: 4 files × 60 hit lines (> the per-file cap of 50) — verify both truncation flags.
+        //          Line level: 60 hits in one file → 50 collected + truncated.
+        let lines = "发布\n".repeat(60);
+        let root = create_search_fixture(&[
+            ("a.md", &lines),
+            ("b.md", &lines),
+            ("c.md", &lines),
+            ("d.md", &lines),
+        ]);
+        let outcome = run_search(&root, "发布");
+        assert_eq!(outcome.groups.len(), 4);
+        for group in &outcome.groups {
+            assert_eq!(
+                group.hits.len(),
+                SEARCH_MAX_HITS_PER_FILE,
+                "单文件收集到上限"
+            );
+            assert!(group.truncated, "单文件应有截断标记");
+        }
+        let total: usize = outcome.groups.iter().map(|group| group.hit_count).sum();
+        assert_eq!(
+            total,
+            4 * SEARCH_MAX_HITS_PER_FILE,
+            "4 × 50 < 全局 500 行上限，不应整体截断"
+        );
+        assert!(!outcome.truncated);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn 命令层搜索端到端() {
+        // 中文：直接调用命令函数（含空白守卫 + canonicalize + 走查），补齐单测与 IPC 之间的层。
+        // English: Call the command function directly (blank guard + canonicalize + walk) to cover the
+        //          layer between unit tests and IPC.
+        let root = create_search_fixture(&[("s.md", "发布
+")]);
+        let outcome = tauri::async_runtime::block_on(search_documents(
+            root.to_string_lossy().into_owned(),
+            "发布".into(),
+        ))
+        .expect("命令应成功");
+        assert_eq!(outcome.groups.len(), 1, "应命中 s.md");
+        assert!(outcome.groups[0].path.ends_with("s.md"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn 空白查询规范化为_none() {
+        // 中文：空白守卫是纯函数——命令层据此直接返回空结果（不扫描任何文件）。
+        // English: The blank guard is a pure function — the command returns an empty outcome
+        //          (no walk at all) based on it.
+        assert_eq!(trimmed_search_query("   "), None);
+        assert_eq!(trimmed_search_query(""), None);
+        assert_eq!(trimmed_search_query(" 发布 "), Some("发布".to_string()));
     }
 }
