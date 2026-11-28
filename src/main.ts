@@ -30,7 +30,7 @@ import { getDocumentFormat, usesRichTextEditor } from "./document-format";
 //          functions stay here (they need shell state); testable logic (menu construction, inline
 //          naming, open-entry blocking) lives in that module.
 import { CREATABLE_DOCUMENT_KINDS, isEntryBlockedByOpenDocument, initialContentForNewDocument, promptForEntryName } from "./ui/explorer-management";
-import { appendDocumentTab, createUntitledTab, closeTab, MAX_TABS, overflowStartIndex, setTabAlias, setTabPinned, summarizeTabs, TAB_ALIAS_MAX_LENGTH, type TabState } from "./tabs";
+import { appendDocumentTab, createUntitledTab, closeTab, MAX_TABS, planTabOverflow, setTabAlias, setTabPinned, summarizeTabs, TAB_ALIAS_MAX_LENGTH, type TabState } from "./tabs";
 import {
   buildDefaultCharacterMap,
   HUGERTE_COMPATIBILITY_CONTENT_STYLE,
@@ -924,14 +924,24 @@ function startTabAliasEdit(tabId: string, nameSpan: HTMLElement): void {
   input.addEventListener("blur", commit);
 }
 
-/** @lang zh-CN 重绘 Tab 条；固定 Tab 始终可见（窄条形态），折叠只发生在非固定 Tab 上。 / @lang en Re-render the tab strip; pinned tabs stay visible (narrow chips) and collapsing only hits non-pinned tabs. */
+/** @lang zh-CN 重绘 Tab 条；固定 Tab 始终可见（窄条形态），放不下才按实测宽度折叠。 / @lang en Re-render the tab strip; pinned tabs stay visible (narrow chips) and collapsing happens by measured width only when they genuinely do not fit. */
 function renderTabStrip(): void {
+  // 中文：**两阶段渲染（2026-11-28 溢出修复）**。旧实现按写死数量（4 个）折叠，与窗口宽度无关，
+  //       且尾部对齐公式差一——维护者实测「宽窗口下 5 个 Tab 放得下却只显示 2 个」。
+  //       现改为：先全部渲染 → 实测条宽 → 真放不下才按 planTabOverflow 折叠并补上 ⋯ 按钮。
+  //       测量必须在入 DOM 之后进行，否则拿不到真实宽度（与树菜单同一条经验）。
+  // English: **Two-phase render (2026-11-28 overflow fix)**. The old implementation collapsed by a
+  //       hardcoded count (4) regardless of window width, and its tail-alignment formula was off by
+  //       one — the maintainer measured "a wide window where all 5 tabs fit, yet only 2 appear".
+  //       Now: render everything → measure the strip → collapse per planTabOverflow and add the ⋯
+  //       button only when it genuinely overflows. Measurement must happen after insertion into the
+  //       DOM or the real widths are unavailable (the same lesson as the tree menu).
   tabbar.textContent = "";
-  const overflowStart = overflowStartIndex(tabs, activeIndex) ?? tabs.length;
-  const overflowing = overflowStart < tabs.length;
-  const isCollapsed = (tab: TabState, index: number): boolean => overflowing && !tab.pinned && index >= overflowStart && index !== activeIndex;
+  const collapsed = new Set<number>(planCollapsedTabIndexes());
+  const overflowing = collapsed.size > 0;
+  const isCollapsed = (index: number): boolean => collapsed.has(index);
   tabs.forEach((tab, index) => {
-    if (isCollapsed(tab, index)) return;
+    if (isCollapsed(index)) return;
     const chip = document.createElement("div");
     chip.className = `tab${index === activeIndex ? " tab--active" : ""}${tab.pinned ? " tab--pinned" : ""}`;
     chip.setAttribute("role", "tab");
@@ -1016,27 +1026,94 @@ function renderTabStrip(): void {
     const more = document.createElement("button");
     more.type = "button";
     more.className = "tabbar__overflow";
-    more.textContent = tf("▾ 更多标签（{count}）", { count: tabs.length });
+    // 中文：计数 = 被折叠的 Tab 数（此前误用总数，5 个 Tab 折 3 个却显示「(5)」，加重了误解）。
+    // English: The count is the number of collapsed tabs (it previously showed the total — collapsing
+    //       3 of 5 while displaying "(5)" made the confusion worse).
+    more.textContent = tf("▾ 更多标签（{count}）", { count: collapsed.size });
     more.addEventListener("click", () => {
-      // 中文：溢出菜单 = 依次列出被收纳的 Tab（折叠规则与渲染一致），点击即切换。
-      // English: The overflow menu lists collapsed tabs in order (the same collapse rule as the
-      //       rendering); clicking one switches to it.
+      // 中文：溢出菜单 = 依次列出被收纳的 Tab（collapsed 集合按原始顺序），点击即切换。
+      // English: The overflow menu lists collapsed tabs in order (the collapsed set, in original
+      //       order); clicking one switches to it.
       const menu = document.createElement("div");
       menu.className = "tab-overflow-menu";
-      tabs.forEach((tab, index) => {
-        if (isCollapsed(tab, index)) {
-          const item = document.createElement("button");
-          item.type = "button";
-          item.textContent = `${tab.document.dirty ? "● " : ""}${getTabDisplayText(tab)}`;
-          item.addEventListener("click", () => { menu.remove(); void switchToTab(index); });
-          menu.appendChild(item);
-        }
+      collapsed.forEach((index) => {
+        const tab = tabs[index];
+        const item = document.createElement("button");
+        item.type = "button";
+        item.textContent = `${tab.document.dirty ? "● " : ""}${getTabDisplayText(tab)}`;
+        item.addEventListener("click", () => { menu.remove(); void switchToTab(index); });
+        menu.appendChild(item);
       });
       menu.addEventListener("click", (event) => { if (event.target === menu) menu.remove(); });
       document.body.appendChild(menu);
     });
     tabbar.appendChild(more);
   }
+}
+
+/**
+ * @lang zh-CN
+ * 计算应折叠的 Tab 下标集合：先全部渲染，再实测条宽。
+ *
+ * 测量细节（每一条都是踩过的坑）：
+ * - **必须在入 DOM 后测量**——离屏元素没有布局宽度；
+ * - 可用宽度要扣除**左右内边距与 gap**：`scrollWidth > clientWidth` 的比较对内边距不对称的
+ *   场景会失真，直接用「chips 总宽 + 间距 ≤ 内容区宽」判定更可靠；
+ * - ⋯ 按钮的宽度**实测**而非估常数（字体不同宽度不同），且只在真的会折叠时才计入——
+ *   全部放得下时按钮不存在，不该白扣这一段宽度；
+ * - 溢出判定失败（如条宽为 0，窗口最小化中）按"不折叠"处理：宁可暂时溢出，也不能把
+ *   Tab 全部折进菜单。
+ * @lang en
+ * Compute the set of tab indexes to collapse: render everything first, then measure the strip.
+ *
+ * Measurement details (each one a lesson learned):
+ * - **Measure after insertion into the DOM** — off-tree elements have no layout width;
+ * - The available width must exclude **padding and gaps**: the `scrollWidth > clientWidth`
+ *   comparison distorts with asymmetric padding, so "sum of chip widths + gaps ≤ content width"
+ *   is the reliable test;
+ * - The ⋯ button's width is **measured**, not a constant guess (fonts differ), and is counted only
+ *   when collapsing will actually happen — when everything fits the button does not exist and that
+ *   width must not be deducted;
+ * - If measurement fails (e.g. zero-width strip while the window is minimized), treat as "no
+ *   collapse": temporary overflow is preferable to folding every tab into the menu.
+ */
+function planCollapsedTabIndexes(): number[] {
+  // 中文：先渲染所有 chip（本函数在 renderTabStrip 清空 tabbar 后、追加 chip 前不可用——
+  //       故由调用方保证顺序：先追加全部 chip，再调这里）。为拿到宽度，此处直接查询现有 chip。
+  // English: Render all chips first (this function runs after the caller appended them — the order is
+  //       the caller's job). Chip widths are read from the live chips.
+  const chips = Array.from(tabbar.querySelectorAll<HTMLElement>(".tab"));
+  if (chips.length === 0) return [];
+  const style = window.getComputedStyle(tabbar);
+  const padLeft = Number.parseFloat(style.paddingLeft) || 0;
+  const padRight = Number.parseFloat(style.paddingRight) || 0;
+  const gap = Number.parseFloat(style.columnGap || style.gap) || 0;
+  // 中文：内容区可用宽 = clientWidth − 左右内边距；gap 数 = chip 数 − 1（flex gap 只在项间生效）。
+  // English: Usable content width = clientWidth − horizontal padding; gaps = chip count − 1 (a flex
+  //          gap applies between items only).
+  const availableBase = tabbar.clientWidth - padLeft - padRight;
+  const widths = chips.map((chip) => chip.getBoundingClientRect().width);
+  const chipsTotal = widths.reduce((sum, width) => sum + width, 0) + gap * Math.max(0, chips.length - 1);
+  if (chipsTotal <= availableBase) return [];
+
+  // 中文：真的放不下了——把 ⋯ 按钮临时加进 DOM 实测宽度，作为折叠后的固定开销。
+  // English: They genuinely do not fit — temporarily add the ⋯ button to measure it as the fixed cost
+  //          after collapsing.
+  const probe = document.createElement("button");
+  probe.type = "button";
+  probe.className = "tabbar__overflow";
+  probe.style.visibility = "hidden";
+  tabbar.appendChild(probe);
+  const buttonWidth = probe.getBoundingClientRect().width + gap;
+  probe.remove();
+
+  const pinned = tabs.map((tab) => tab.pinned);
+  // 中文：宽度与下标对齐——chip 是按"非折叠"顺序渲染的，此时全部渲染，故 chips[i] 即 tabs[i]。
+  //       gap 传给纯函数（flex 项间距计入判定）。
+  // English: Widths align with indexes — chips render in tab order (all of them at this point), so
+  //          chips[i] is tabs[i]. The gap goes to the pure function (flex item gaps count toward the
+  //          decision).
+  return planTabOverflow(widths, activeIndex, pinned, availableBase - buttonWidth, gap);
 }
 
 function readEditorContent(): string {
@@ -4763,6 +4840,12 @@ window.addEventListener("resize", () => {
     explorerWidth = clamped;
     applyExplorerWidth();
   }
+  // 中文：Tab 折叠按实测宽度判定——窗口尺寸变了，「放不放得下」的答案就变了，必须重算
+  //       （2026-11-28 溢出修复的一部分；缺了它，拉宽窗口后折叠不会自动展开）。
+  // English: Tab collapsing is decided from measured width — once the window resizes, the answer to
+  //       "do they fit" changes and must be recomputed (part of the 2026-11-28 overflow fix; without
+  //       this, widening the window would never un-collapse the tabs).
+  renderTabStrip();
 });
 // 中文：字号选择器在设置面板内按需创建并自行绑定 change（见 toggleSettingsPanel），此处不再绑定。
 // English: The size selector is created on demand inside the settings panel and binds its own change

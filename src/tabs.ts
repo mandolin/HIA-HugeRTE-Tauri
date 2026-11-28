@@ -105,35 +105,68 @@ export function summarizeTabs(tabs: TabState[]): { total: number; dirty: number 
 
 /**
  * @lang zh-CN
- * 溢出菜单条目：Tab 过多被收纳时返回**首个可折叠 Tab**的下标（0 计），未溢出返回 null。
- * F6 规则：固定 Tab 永不折叠（始终可见），折叠只发生在**非固定 Tab 序列**里；活动 Tab
- * （无论固定与否）始终可见。展示宽度按每个 Tab 14rem 估算，超出画布约 64rem 即视为溢出。
- * 渲染规则（main.ts）：折叠 = 非 pinned 且 index ≥ 返回值 且 ≠ activeIndex。
+ * 溢出折叠规划（纯函数）：给定每个 Tab 的**实测宽度**与条可用宽度，返回应折叠的下标集合
+ * （按原始顺序排列，供溢出菜单按序展示）。
+ *
+ * **2026-11-28 修复**：此前 `overflowStartIndex` 按**数量**折叠（写死 `maxVisible = 4`，与窗口
+ * 宽度无关），且尾部对齐公式差一（活动 Tab 在末尾时只显示 2 个而非 4 个——代码与注释承诺矛盾）。
+ * 维护者实测报告「窗口很宽、5 个明明放得下却只出现 2 个」。改为**按实测宽度**规划后：
+ * 放得下就全部显示，放不下才折叠，且固定 Tab 与活动 Tab 永不折叠。
+ *
+ * 折叠顺序为**从右往左**（保留下标靠前的 Tab）：左侧 Tab 的位置保持稳定，符合旧规则
+ * 「前段保持不动」的心智；活动 Tab 无论在哪都不被折叠。
  * @lang en
- * Overflow bookkeeping: when tabs no longer fit, return the **index of the first collapsible
- * tab** (0-based), else null. F6 rule: pinned tabs never collapse (always visible), collapsing
- * happens only within the **non-pinned sequence**; the active tab (pinned or not) stays visible.
- * Display width estimates 14rem per tab with ~64rem of usable strip width. Render rule (main.ts):
- * collapsed = not pinned and index >= the returned value and index != activeIndex.
+ * Overflow collapse planning (pure function): given each tab's **measured width** and the strip's
+ * usable width, return the indexes that should collapse (in original order, so the overflow menu can
+ * list them in order).
+ *
+ * **Fixed 2026-11-28**: the previous `overflowStartIndex` collapsed by **count** (a hardcoded
+ * `maxVisible = 4`, ignoring window width) and its tail-alignment formula was off by one (an active
+ * tab at the end left only 2 visible instead of 4 — the code contradicted its own documented promise).
+ * The maintainer measured "a wide window where all 5 clearly fit, yet only 2 appear". Planning from
+ * **measured widths** instead: show everything that fits, collapse only what does not, and never
+ * collapse pinned or active tabs.
+ *
+ * Collapsing proceeds **from the right** (lower indexes stay put): the left side keeps its positions,
+ * matching the old rule's "the head stays put" mental model; the active tab is never collapsed
+ * wherever it sits.
  */
-export function overflowStartIndex(tabs: TabState[], activeIndex: number, maxVisible = 4): number | null {
-  const nonPinnedIndexes = tabs.reduce<number[]>((indexes, tab, index) => {
-    if (!tab.pinned) indexes.push(index);
-    return indexes;
-  }, []);
-  if (nonPinnedIndexes.length <= maxVisible) return null;
-  const activeOrdinal = nonPinnedIndexes.indexOf(activeIndex);
-  // 中文：活动 Tab 在可见前段（含固定活动 Tab，序数 -1）→ 折叠点取第 maxVisible 个非固定 Tab
-  //       （前段满容量可见）；活动 Tab 落在后段 → 尾部对齐，折叠点 = 序数 − maxVisible + 1
-  //       （保证活动 Tab 与它之前的 maxVisible−1 个可见）。
-  // English: With the active tab in the visible head (including a pinned active tab, ordinal -1),
-  //       the collapse point is the maxVisible-th non-pinned tab (the head fills the capacity);
-  //       once the active tab falls into the tail, align to the tail — collapse point =
-  //       ordinal - maxVisible + 1 (keeping the active tab and its maxVisible-1 predecessors).
-  const collapseOrdinal = activeOrdinal >= 0 && activeOrdinal >= maxVisible
-    ? activeOrdinal - maxVisible + 1
-    : maxVisible;
-  return nonPinnedIndexes[collapseOrdinal];
+export function planTabOverflow(
+  widths: number[],
+  activeIndex: number,
+  pinned: readonly boolean[],
+  availableWidth: number,
+  gap = 0
+): number[] {
+  // 中文：候选 = 非固定且非活动的下标，按**从右往左**排序（先丢最右侧的）。
+  // English: Candidates = non-pinned, non-active indexes, ordered **right to left** (the rightmost
+  //          drops first).
+  const candidates: number[] = [];
+  for (let index = widths.length - 1; index >= 0; index -= 1) {
+    if (!pinned[index] && index !== activeIndex) candidates.push(index);
+  }
+  // 中文：总宽含 gap——n 片 Tab 有 n−1 个项间距，漏算会让"刚好放得下"的判定偏乐观，
+  //       最终渲染仍溢出几个像素（flex gap 只在项之间生效）。
+  // English: The total includes gaps — n tabs have n−1 inter-item gaps; missing them makes the
+  //          "just fits" verdict optimistic and the final render still overflows by a few pixels
+  //          (a flex gap applies between items only).
+  let remaining = widths.reduce((sum, width) => sum + width, 0) + gap * Math.max(0, widths.length - 1);
+  if (remaining <= availableWidth) return [];
+  // 中文：贪心丢弃——每丢一片就重算剩余总宽（减去该片宽度与一个 gap）；只剩固定 + 活动时
+  //       停手（它们不可折叠，真放不下就由 CSS 裁剪兜底，与旧行为一致）。
+  // English: Greedy drop — recompute the remaining total after each drop (the chip's width plus one
+  //          gap); stop when only pinned and active tabs remain (they cannot collapse; genuine
+  //          overflow is then left to CSS clipping, same as the old behaviour).
+  const collapsed: number[] = [];
+  for (const index of candidates) {
+    if (remaining <= availableWidth) break;
+    remaining -= widths[index] + gap;
+    collapsed.push(index);
+  }
+  // 中文：菜单按原始顺序展示（与条上的视觉顺序一致），而非丢弃顺序。
+  // English: The menu lists collapsed tabs in original order (matching the visual strip order), not
+  //          drop order.
+  return collapsed.sort((a, b) => a - b);
 }
 
 /** @lang zh-CN 别名上限（字符数），超出截断（W-hrt-P14 F6 稿 3）。 / @lang en The alias cap (characters); longer input truncates (W-hrt-P14 F6 draft 3). */
