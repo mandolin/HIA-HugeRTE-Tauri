@@ -12,7 +12,7 @@ Entries accumulate here until the `2.0.0` release; this line ships no intermedia
 - **Save As** validates the target extension against the current format. If the filename has no extension, saving supplies an extension for that format.
 - The file tree's context menu can create folders and documents, rename entries within a directory, and move entries to the Recycle Bin within the authorized workspace. Close an open document before renaming or removing its file.
 - The **Insert local image** action copies the selected image into the HTML document's `assets/` folder and inserts a relative reference. On a name collision, Windows keeps the original and assigns the copy a new name.
-- **Deleting always goes to the Recycle Bin**, never to permanent deletion, so an accidental delete can be recovered. When the Recycle Bin is unavailable for a location (for example a network drive), the system warns before destroying anything.
+- The delete confirmation names the entry and asks to move it to the Recycle Bin. If the location cannot use the Recycle Bin, Windows requests separate confirmation before permanent deletion.
 - Write permission is limited to the open document's folder and its subfolders, plus the working directory when the document lives inside it. The application never accepts an arbitrary write path from the interface layer, and no general-purpose filesystem capability was added.
 
 ## v1.2.0 - 2026-11-19
