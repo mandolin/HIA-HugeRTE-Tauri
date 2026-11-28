@@ -19,7 +19,7 @@ The current workspace release line (`v1.2.0`) provides a focused local-document 
 - Pick a **system or HIA open-source font stack** for both the shell and the editor, independent of the theme.
 - Ship as a portable ZIP: extract it to a directory and run the executable without a traditional installer.
 
-The current alpha supports UTF-8 `.htm` and `.html` documents only. It is not a browser sandbox and does not promise safe execution of arbitrary document scripts or preservation of legacy encodings.
+The development line for `v2.0.0` also opens UTF-8 Markdown (`.md`, `.markdown`) and plain text (`.txt`, `.text`, `.log`). Both use a text editor that preserves existing line endings and the BOM. Markdown includes a read-only preview that can sit alongside the source or fill the editor area. **Save As** keeps the document's format.
 
 ## Intended platform
 

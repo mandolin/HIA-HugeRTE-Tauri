@@ -12,7 +12,7 @@ Opening a document does not imply that its scripts, network requests, embedded f
 
 **Explorer write operations** are the first capability that writes to paths the user never opened, so they are constrained deliberately (ADR-0007): the frontend supplies only a parent directory plus a single-segment name (never an arbitrary absolute write target); the native layer canonicalizes the parent, checks it against the authorised write scope (the open document's directory tree, or the working-directory tree when that directory lies inside it), validates the name against an allow-list, and refuses to touch any document that is currently open. Deletion always goes to the **Recycle Bin**, never to permanent deletion — if the Recycle Bin is unavailable, the system warns rather than silently destroying the file. No general-purpose filesystem plugin is added; each operation is a purpose-built native command.
 
-**Markdown rendering** treats the document as untrusted: raw HTML inside Markdown is escaped rather than executed, and the renderer's link-protocol allow-list rejects `javascript:`, `vbscript:`, `file:` and non-image `data:` schemes. These settings are pinned by contract tests, so enabling raw HTML would be an explicit security decision rather than an incidental edit.
+**Markdown previews** show raw HTML as text. Link labels are non-interactive. The app resolves relative images through the native document-asset scope, and shows an unavailable-image label for all other references.
 
 ## Boundary grading
 
@@ -39,5 +39,5 @@ Boundaries are graded rather than listed as permanent exclusions: **A (hard boun
 
 - Only UTF-8-encoded documents are supported, with extensions `.htm` / `.html` (HTML), `.md` / `.markdown` (Markdown) or `.txt` / `.text` / `.log` (plain text); legacy encodings are neither detected nor converted.
 - Line endings and byte-order marks are preserved verbatim; the application never normalises them.
-- No lossless round-trip is promised for **HTML** features outside the tested HugeRTE editing contract; editor output follows HugeRTE behaviour and the registered compatibility configuration. Markdown and plain text are not re-serialized at all — their bytes are written back as read.
+- HTML output follows the tested HugeRTE compatibility contract. Markdown and plain text retain the original bytes outside edits. Save As accepts extensions for the current format.
 - Markdown rendering is a preview convenience, not a conformance claim: no CommonMark level, plugin support or AST round-trip is promised.

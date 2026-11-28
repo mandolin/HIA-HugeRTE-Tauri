@@ -10,11 +10,11 @@ Each contract lists its guarantee, the automated evidence guarding it, and the c
 
 - Documents are UTF-8 encoded, with one of these supported extensions (case-insensitive): **HTML** `.htm` / `.html`, **Markdown** `.md` / `.markdown`, **plain text** `.txt` / `.text` / `.log`. Files without a supported extension are rejected rather than guessed.
 - The **editing channel depends on the format**: HTML documents use the rich-text (WYSIWYG) editor; Markdown and plain text are edited as **plain text**, byte-for-byte as they are on disk. This is not a preference — a rich-text editor rewrites Markdown syntax and wraps plain text in HTML tags, so the two channels exist to keep those formats faithful.
-- **Line endings and byte-order marks are preserved verbatim.** A `\r\n` file stays `\r\n`, and a file without a trailing newline keeps having none. The application never normalises line endings.
+- **Markdown and plain text preserve untouched line endings and the UTF-8 BOM.** Saving without edits is byte-for-byte. New line breaks use the file's first line-ending style, with LF for files without a line break. A trailing newline changes only if the edit changes it.
 - Opening a complete **HTML** document and saving it — **even with no edits** — preserves the document's full structure: the doctype, `<head>` (including `<meta charset>` and `<title>`), the `<body …>` open tag with its attributes, and everything after `</body>` (typically `</body></html>`). This structure guarantee applies to HTML only; Markdown and plain text have no head/body concept.
 - The editor surface carries the HTML document **body** only; document-level head content is preserved separately and reassembled on save. Editing the head/doctype is possible through the source views.
 - Tabs may carry a display alias; the alias is **never** written into the file or used as a file name.
-- A save-as path that already carries a supported extension keeps it: saving as `notes.md` never becomes `notes.html`.
+- **Save As** accepts extensions for the current format, case-insensitively. With no extension, the picker supplies one for the active format. If the picker returns a name without an extension, the app supplies `.html`, `.md` or `.txt` for the current format. A different format or an unsupported extension is rejected before writing.
 
 **Not guaranteed**
 
@@ -23,9 +23,9 @@ Each contract lists its guarantee, the automated evidence guarding it, and the c
 - **Markdown semantics beyond rendering**: the application renders Markdown for preview but does not promise a CommonMark conformance level, plugin support, or a round-trip through a Markdown AST. The file on disk is the source of truth and is never rewritten from a rendered tree.
 - Execution of scripts inside documents (the editor is not a browser sandbox).
 
-**Migration note (v2.0.0)**: the `1.0.0` line guaranteed HTML only and rejected every other extension. `2.0.0` widens the accepted extensions and adds the Markdown/plain-text editing channel. Nothing is removed: every `.htm` / `.html` document that opened under `1.0.0` still opens and saves identically.
+**Migration note (v2.0.0)** — The accepted extensions now include Markdown and plain text. Existing HTML files continue to use the rich-text editor and the HTML structure contract. When saving a copy, choose an extension for the current format.
 
-**Evidence**: `src/document.test.ts` (whole-document split/reassembly invariants), `src/document-format.test.ts` (three-format classification, extension handling), `src/markdown/render.test.ts` (raw HTML escaped, link-protocol whitelist), `src/contract-freeze.test.ts` (format whitelist single source of truth, renderer security configuration), `src-tauri/src/lib.rs` tests (`接受三格式扩展名且忽略大小写`, `markdown_文档的换行与无尾换行原样往返`).
+**Evidence** — `src/document.test.ts` covers HTML reassembly, `src/document-format.test.ts` covers classification, `src/plain-text.test.ts` covers editable byte preservation, `src/markdown/render.test.ts` covers HTML escaping and link protocols, and `src/contract-freeze.test.ts` locks the format routing and renderer configuration. The Rust tests cover same-format Save As and byte-for-byte I/O.
 
 ## 2. Keyboard shortcuts
 
@@ -38,6 +38,8 @@ Each contract lists its guarantee, the automated evidence guarding it, and the c
 | `Ctrl+S` | Save the active document |
 | `Ctrl+F` | Find and replace inside the editor |
 | `Esc` | Close the open modal, dropdown or inline editor (the safe, non-committing default) |
+
+In the `v2.0.0` line, `Ctrl+O` also opens Markdown and plain text. Find and replace continues to apply to the HTML editor.
 
 **Policy**: adding shortcuts is allowed in a minor release when it does not conflict with the table above; **changing or removing** an entry requires a major version and a CHANGELOG note.
 
@@ -58,6 +60,8 @@ All application data lives beside the executable when that directory is writable
 | `data/recent-files.json` | Recent-file list: path + last-opened timestamp (max 50, newest first) | Every successful open |
 | `data/session.json` | Restorable tab group: path, pinned flag, alias, active index (max 20) | Tab-structure changes |
 | `data/autosave/drafts.json` + `data/autosave/draft-<n>.html` | Unsaved-draft index and bodies (max 20) | Debounced edits (1 s) |
+
+Draft body files keep these storage names for every format. A draft with a text-document origin can contain zero bytes when the document was cleared.
 
 **Guaranteed**: the file names, locations and top-level shapes above. Unknown fields in these files are ignored when reading (forward compatibility); corrupt or missing files degrade to empty state instead of failing startup.
 
@@ -89,8 +93,9 @@ Interface preferences persist in the WebView profile (`localStorage`) under thes
 | `hia-hugerte.theme` | Colour theme (`system` default, or one of the built-in theme ids) |
 | `hia-hugerte.font-stack` | Font stack (`system` default / `hia`) |
 | `hia-hugerte.working-directory` | Working directory path (empty/absent = unset). Added in `2.0.0`; a new key, never a repurposed one |
+| `hia-hugerte.markdown-split` | Source pane width as a percentage in side-by-side Markdown view. Added in `2.0.0`. |
 
-**Evidence**: the read/write sites are centralised in `src/main.ts` and `src/ui/themes.ts`; the constants are asserted by the browser structure probe described in the release evidence and by `src/contract-freeze.test.ts`.
+**Evidence** — `src/contract-freeze.test.ts` locks the keys used by `src/main.ts`, `src/ui/themes.ts`, `src/ui/strings.ts` and `src/ui/plain-text-view.ts`.
 
 ## 6. Not contracted
 
