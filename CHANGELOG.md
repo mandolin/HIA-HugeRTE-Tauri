@@ -2,9 +2,41 @@
 
 All notable public changes will be documented in this file.
 
-## Unreleased (targets 2.0.0)
+## v2.0.0 - 2026-11-28
 
-Entries accumulate here until the `2.0.0` release; this line ships no intermediate minor versions.
+A major release: the document format contract widens beyond HTML, the file tree becomes writable within an explicitly authorised scope, and the sidebar can search a working folder. Every `1.x` HTML document still opens and saves identically.
+
+### Document formats
+
+- Added **Markdown and plain-text editing** for `.md`, `.markdown`, `.txt`, `.text` and `.log`. These formats are edited as plain text — the rich-text editor is HTML-only because it would rewrite Markdown syntax and wrap plain text in tags. **Line endings and any UTF-8 BOM are preserved byte-for-byte**; the application never normalises them.
+- Markdown documents offer a **read-only preview** that opens alongside the source when there is room, with a full-area alternative in smaller windows. Raw HTML inside a document is shown as text, link labels display without navigation, and images load only from permitted relative paths.
+- **Save As** validates the target extension against the current format, so an HTML document can no longer be silently written as `.txt`. A filename without an extension receives that format's extension.
+- The **document-format contract** (§1) now covers the three formats, with a migration note: this release only widens the accepted extensions — nothing is removed from the `1.0` guarantees, and the structural preservation of `doctype`/`<head>`/`<body>` continues to apply to HTML documents.
+
+### Working folder and file management
+
+- Added a **working folder**: pick a project root through the system folder picker and the sidebar can browse it. A source indicator states whether the tree is showing the working folder or the document folder, with a one-click switch, and the choice persists.
+- The file tree's **context menu** can create a folder, create an HTML/Markdown/plain-text document, rename within a directory, and delete. Renaming never moves a file between directories.
+- **Deleting moves entries to the Recycle Bin**, never permanently, and the confirmation says so. Where a location cannot use the Recycle Bin (for example a network drive), Windows asks separately before permanent deletion.
+- A document that is currently open cannot be renamed or deleted — close its tab first.
+- **Write permission is scoped**: the open document's folder and its subfolders, plus the working folder when the document lives inside it. The interface layer never supplies an arbitrary write path, and no general-purpose filesystem capability was added.
+- The **Insert local image** action copies the selected image into the document's `assets/` folder and inserts a relative reference (the system assigns a new name on collision).
+
+### Search
+
+- Added a **working-folder search scope** to the sidebar alongside the existing search across open tabs. Results are grouped by file with source line numbers and context; clicking one opens the file at that line. Only HTML, Markdown and plain-text documents are searched — binary files, files over 4 MB and non-UTF-8 files are skipped.
+
+### Interface
+
+- **Recent files** marks entries whose file no longer exists.
+- Added an **element path indicator** to the status bar showing the HTML element hierarchy at the caret (for example `p > strong`).
+- The tab strip now collapses tabs by **measured width** instead of a fixed count, so tabs stay visible whenever they fit and the overflow menu shows how many are hidden.
+
+### Fixes
+
+- Fixed **`Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+F` doing nothing**. The contract promised these shortcuts and the menu displayed them, but no keyboard handler had ever been bound — pressing `Ctrl+S` inside the editor had no effect. They now work in both the shell and the editing area, including after switching the interface language.
+- Fixed the **status bar being squeezed** by the explorer's root-source row on narrow windows.
+- Fixed the **tab strip hiding tabs that fit** (see Interface above).
 
 - Fixed **`Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+F` doing nothing**. The contract promised these shortcuts and the menu displayed them, but no keyboard handler had ever been bound — pressing `Ctrl+S` inside the editor had no effect at all. The shortcuts now work in both the shell and the editing area, including after switching the interface language (which rebuilds the editor).
 - Added **Markdown and plain-text editing** for `.md`, `.markdown`, `.txt`, `.text` and `.log`. Saving preserves existing line endings and any UTF-8 BOM. The read-only Markdown preview opens alongside the source when there is room, with a full-area alternative in smaller windows.
